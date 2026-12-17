@@ -181,8 +181,12 @@ export class LessonsController {
   @Post('courses/:courseId/drip-schedule')
   @UseGuards(RolesGuard)
   @Roles(UserRole.INSTRUCTOR, UserRole.ADMIN)
-  @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Configure drip schedule pacing for a course (Instructor/Admin)' })
+  @HttpCode(HttpStatus.ACCEPTED)
+  @ApiOperation({
+    summary: 'Configure drip schedule pacing for a course (Instructor/Admin)',
+    description:
+      'Unlock schedules for active enrollments are recalculated asynchronously in the background.',
+  })
   configureCourseDrip(
     @Param('courseId') courseId: string,
     @CurrentUser('id') instructorId: string,
@@ -203,8 +207,12 @@ export class LessonsController {
   @Patch(':id/drip-schedule')
   @UseGuards(RolesGuard)
   @Roles(UserRole.INSTRUCTOR, UserRole.ADMIN)
-  @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Configure specific unlock delay or date for a lesson (Instructor/Admin)' })
+  @HttpCode(HttpStatus.ACCEPTED)
+  @ApiOperation({
+    summary: 'Configure specific unlock delay or date for a lesson (Instructor/Admin)',
+    description:
+      'Unlock schedules for active enrollments are recalculated asynchronously in the background.',
+  })
   configureLessonDrip(
     @Param('id') lessonId: string,
     @CurrentUser('id') instructorId: string,

@@ -11,6 +11,8 @@ import {
   DATA_EXPORT_QUEUE,
   CERTIFICATE_ISSUANCE_JOB,
   CERTIFICATE_ISSUANCE_QUEUE,
+  DRIP_RESYNC_JOB,
+  DRIP_RESYNC_QUEUE,
 } from './queue.constants';
 
 export class NotificationEmailJobData {
@@ -59,6 +61,16 @@ export class CertificateIssuanceJobData {
   courseId: string;
 }
 
+export class DripResyncJobData {
+  @IsString()
+  @IsNotEmpty()
+  courseId: string;
+
+  @IsString()
+  @IsNotEmpty()
+  lessonId?: string;
+}
+
 export interface QueueJobStatus {
   id: string;
   queue: string;
@@ -78,6 +90,8 @@ export class QueueService {
     private readonly dataExportQueue: Queue<DataExportJobData>,
     @InjectQueue(CERTIFICATE_ISSUANCE_QUEUE)
     private readonly certificateIssuanceQueue: Queue<CertificateIssuanceJobData>,
+    @InjectQueue(DRIP_RESYNC_QUEUE)
+    private readonly dripResyncQueue: Queue<DripResyncJobData>,
   ) {}
 
   async enqueueNotificationEmail(payload: unknown) {
@@ -131,6 +145,17 @@ export class QueueService {
     data.courseId = courseId;
 
     const job = await this.certificateIssuanceQueue.add(CERTIFICATE_ISSUANCE_JOB, data);
+    return { id: job.id as string, status: await job.getState() };
+  }
+
+  async enqueueDripResync(courseId: string, lessonId?: string) {
+    const data = new DripResyncJobData();
+    data.courseId = courseId;
+    if (lessonId) {
+      data.lessonId = lessonId;
+    }
+
+    const job = await this.dripResyncQueue.add(DRIP_RESYNC_JOB, data);
     return { id: job.id as string, status: await job.getState() };
   }
 }
