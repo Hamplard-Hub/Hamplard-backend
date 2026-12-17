@@ -262,8 +262,16 @@ export class PayoutsService {
     return payout;
   }
 
+  private static readonly ALLOWED_TRANSITIONS: Record<PayoutStatus, PayoutStatus[]> = {
+    [PayoutStatus.PENDING]: [PayoutStatus.PROCESSING],
+    [PayoutStatus.PROCESSING]: [PayoutStatus.COMPLETED, PayoutStatus.FAILED],
+    [PayoutStatus.FAILED]: [PayoutStatus.PENDING],
+    [PayoutStatus.COMPLETED]: [],
+  };
+
   /**
-   * Track payout status transitions (PENDING -> PROCESSING -> COMPLETED/FAILED).
+   * Track payout status transitions (PENDING -> PROCESSING -> COMPLETED/FAILED,
+   * FAILED -> PENDING for retry). COMPLETED requires a verified txHash.
    */
   async updatePayoutStatus(payoutId: string, dto: UpdatePayoutStatusDto, adminId?: string, ipAddress?: string) {
     const payout = await this.prisma.payout.findUnique({
@@ -274,26 +282,51 @@ export class PayoutsService {
       throw new NotFoundException('Payout record not found');
     }
 
+    const allowed = PayoutsService.ALLOWED_TRANSITIONS[payout.status] ?? [];
+    if (!allowed.includes(dto.status)) {
+      throw new BadRequestException(
+        `Invalid payout status transition: ${payout.status} -> ${dto.status}`,
+      );
+    }
+
+    const txHash = dto.txHash ?? payout.txHash;
+    if (dto.status === PayoutStatus.COMPLETED) {
+      if (!txHash || !txHash.trim()) {
+        throw new BadRequestException(
+          'A verified txHash is required to mark a payout as COMPLETED',
+        );
+      }
+      if (dto.txHashVerified === false) {
+        throw new BadRequestException(
+          'txHash must be verified before marking a payout as COMPLETED',
+        );
+      }
+    }
+
     const updated = await this.prisma.payout.update({
       where: { id: payoutId },
       data: {
         status: dto.status,
-        txHash: dto.txHash ?? payout.txHash,
+        txHash,
       },
     });
 
-    if (adminId) {
-      await this.prisma.adminAuditLog.create({
-        data: {
-          actorId: adminId,
-          action: AuditAction.PAYOUT_STATUS_CHANGED,
-          targetType: AuditTargetType.PAYOUT,
-          targetId: payoutId,
-          metadata: { previousStatus: payout.status, newStatus: dto.status, txHash: dto.txHash, instructorId: payout.instructorId, amount: Number(payout.amount) },
-          ipAddress,
+    await this.prisma.adminAuditLog.create({
+      data: {
+        actorId: adminId ?? 'system',
+        action: AuditAction.PAYOUT_STATUS_CHANGED,
+        targetType: AuditTargetType.PAYOUT,
+        targetId: payoutId,
+        metadata: {
+          previousStatus: payout.status,
+          newStatus: dto.status,
+          txHash,
+          instructorId: payout.instructorId,
+          amount: Number(payout.amount),
         },
-      });
-    }
+        ipAddress,
+      },
+    });
 
     this.logger.log(
       `Payout status transition: ${payoutId} updated from ${payout.status} to ${dto.status}`,

@@ -954,6 +954,9 @@ model Notification {
   data      Json?
   read      Boolean          @default(false)
   emailSent Boolean          @default(false)
+  // Set when the notification was delivered as an individual email by
+  // notifyUser(), so the daily digest skips it and avoids duplicates (#455).
+  emailedAt DateTime?
   createdAt DateTime         @default(now())
 
   // Relations

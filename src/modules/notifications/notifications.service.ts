@@ -68,6 +68,11 @@ export class NotificationsService {
             type,
           });
           emailJobId = job.id;
+          // Mark as emailed so the daily digest does not send it a second time.
+          await this.prisma.notification.update({
+            where: { id: notification.id },
+            data: { emailSent: true },
+          });
         } catch (error) {
           this.logger.error(`Failed to enqueue email for user ${userId}`, error.message);
         }
@@ -312,51 +317,83 @@ export class NotificationsService {
     });
   }
 
+  private static readonly DIGEST_BATCH_SIZE = 100;
+
   @Cron('0 0 8 * * *')
   async sendDailyDigest() {
     const doDigest = async () => {
-      const users = await this.prisma.notificationDigestPreference.findMany({
-        where: { emailEnabled: true },
-        include: { user: true },
-      });
+      let cursor: string | undefined;
 
-      for (const entry of users) {
-        const since = entry.lastDigestAt ?? new Date(Date.now() - 24 * 60 * 60 * 1000);
-        const unreadNotifications = await this.prisma.notification.findMany({
-          where: {
-            userId: entry.userId,
-            read: false,
-            createdAt: { gte: since },
-          },
-          orderBy: { createdAt: 'desc' },
+      while (true) {
+        const batch = await this.prisma.notificationDigestPreference.findMany({
+          where: { emailEnabled: true },
+          include: { user: true },
+          orderBy: { id: 'asc' },
+          take: NotificationsService.DIGEST_BATCH_SIZE,
+          ...(cursor ? { skip: 1, cursor: { id: cursor } } : {}),
         });
 
-        if (!unreadNotifications.length) {
-          continue;
+        if (!batch.length) {
+          break;
+        }
+        cursor = batch[batch.length - 1].id;
+
+        for (const entry of batch) {
+          const since = entry.lastDigestAt ?? new Date(Date.now() - 24 * 60 * 60 * 1000);
+
+          // Types the user has disabled for email must not appear in the digest.
+          const emailDisabledPrefs = await this.prisma.notificationPreference.findMany({
+            where: { userId: entry.userId, email: false },
+            select: { type: true },
+          });
+          const emailDisabledTypes = emailDisabledPrefs.map((pref) => pref.type);
+
+          const unreadNotifications = await this.prisma.notification.findMany({
+            where: {
+              userId: entry.userId,
+              read: false,
+              emailSent: false,
+              createdAt: { gte: since },
+              ...(emailDisabledTypes.length ? { type: { notIn: emailDisabledTypes } } : {}),
+            },
+            orderBy: { createdAt: 'desc' },
+          });
+
+          if (!unreadNotifications.length) {
+            continue;
+          }
+
+          const html = this.renderDigestTemplate(entry.user.name ?? entry.user.email ?? 'there', unreadNotifications);
+          const recipient = entry.user.email;
+          if (!recipient) {
+            this.logger.warn(`Skipping digest for ${entry.userId}: no email address`);
+            continue;
+          }
+
+          try {
+            await this.transporter.sendMail({
+              from: this.config.get('EMAIL_FROM', 'noreply@hamplard.com'),
+              to: recipient,
+              subject: 'Your daily Hamplard digest',
+              text: `You have ${unreadNotifications.length} unread updates.`,
+              html,
+            });
+            await this.prisma.notification.updateMany({
+              where: { id: { in: unreadNotifications.map((n) => n.id) } },
+              data: { emailSent: true },
+            });
+            await this.prisma.notificationDigestPreference.update({
+              where: { id: entry.id },
+              data: { lastDigestAt: new Date() },
+            });
+            this.logger.log(`Digest email sent to ${recipient}`);
+          } catch (error: any) {
+            this.logger.error(`Digest email failed for ${recipient}`, error.message);
+          }
         }
 
-        const html = this.renderDigestTemplate(entry.user.name ?? entry.user.email ?? 'there', unreadNotifications);
-        const recipient = entry.user.email;
-        if (!recipient) {
-          this.logger.warn(`Skipping digest for ${entry.userId}: no email address`);
-          continue;
-        }
-
-        try {
-          await this.transporter.sendMail({
-            from: this.config.get('EMAIL_FROM', 'noreply@hamplard.com'),
-            to: recipient,
-            subject: 'Your daily Hamplard digest',
-            text: `You have ${unreadNotifications.length} unread updates.`,
-            html,
-          });
-          await this.prisma.notificationDigestPreference.update({
-            where: { id: entry.id },
-            data: { lastDigestAt: new Date() },
-          });
-          this.logger.log(`Digest email sent to ${recipient}`);
-        } catch (error: any) {
-          this.logger.error(`Digest email failed for ${recipient}`, error.message);
+        if (batch.length < NotificationsService.DIGEST_BATCH_SIZE) {
+          break;
         }
       }
     };

@@ -145,6 +145,11 @@ export class EnrollmentsService {
         // Consume the quote and redeem its coupon / referral reward (issue #333)
         await this.checkoutQuotes.consumeWithinTransaction(tx, quote, studentId, newEnrollment.id);
 
+        // Remove any matching wishlist item now that the student owns the course (issue #450)
+        await tx.wishlist.deleteMany({
+          where: { studentId, courseId },
+        });
+
         // Update course stats
         await tx.course.update({
           where: { id: courseId },
@@ -377,6 +382,17 @@ export class EnrollmentsService {
     amountPaid: number,
   ) {
     const { studentId, courseId } = enrollment;
+
+    // Remove any matching wishlist item now that the student owns the course (issue #450)
+    try {
+      await this.prisma.wishlist.deleteMany({
+        where: { studentId, courseId },
+      });
+    } catch (error) {
+      this.logger.warn(
+        `Wishlist cleanup failed for student ${studentId} / course ${courseId}: ${error.message}`,
+      );
+    }
 
     // Persist fraud flag if score is HIGH (action=FLAG) and not yet persisted (issue #405)
     if (fraudResult.action === 'FLAG' && !fraudResult.flagId) {
