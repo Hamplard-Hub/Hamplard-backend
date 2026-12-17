@@ -288,6 +288,7 @@ model User {
   isBanned       Boolean   @default(false)
   bannedAt       DateTime?
   banReason      String?
+  banNotes       String?
   isSuspended    Boolean   @default(false)
   suspendedAt    DateTime?
   suspendedUntil DateTime?
@@ -1221,6 +1222,7 @@ model KycSubmission {
   documentType   KycDocumentType
   documentUrl    String          // uploaded file path / URL
   additionalUrl  String?         // second document (e.g. selfie)
+  notes          String?         // submitter-supplied notes captured at submission time
   status         KycStatus       @default(PENDING)
   adminNotes     String?
   reviewedById   String?

@@ -168,7 +168,7 @@ export class NotificationsService {
         ...(hiddenTypes.length ? { type: { notIn: hiddenTypes } } : {}),
       },
     });
-    return { count, unreadCount: count };
+    return { count };
   }
 
   async processEmailJob(data: {
@@ -214,7 +214,6 @@ export class NotificationsService {
       success: true,
       notification: updatedNotification,
       count: unreadCount,
-      unreadCount,
     };
   }
 
@@ -232,7 +231,6 @@ export class NotificationsService {
       success: true,
       markedCount: result.count,
       count: unreadCount,
-      unreadCount,
     };
   }
 

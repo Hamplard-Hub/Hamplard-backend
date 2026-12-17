@@ -619,6 +619,13 @@ export class EnvironmentVariables {
   @Min(1)
   @IsOptional()
   REFERRAL_MAX_REWARDS_PER_REFERRER: number = 50;
+
+  /** Cooldown (in hours) before an instructor may resubmit KYC after rejection (issue #453). */
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @IsOptional()
+  KYC_REJECTION_COOLDOWN_HOURS: number = 24;
 }
 
 /**

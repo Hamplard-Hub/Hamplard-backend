@@ -1,5 +1,5 @@
 import { Body, Controller, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
+import { ApiTags, ApiOperation, ApiBearerAuth, ApiDeprecated } from '@nestjs/swagger';
 import { NotificationType } from '@prisma/client';
 import { NotificationsService } from './notifications.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
@@ -27,7 +27,8 @@ export class NotificationsController {
   }
 
   @Get('unread/count')
-  @ApiOperation({ summary: 'Get unread notification count for the authenticated user (alias)' })
+  @ApiDeprecated('Use GET /notifications/unread-count instead. This alias will be removed in the next release.')
+  @ApiOperation({ summary: 'Get unread notification count for the authenticated user (deprecated alias)' })
   getUnreadCountAlias(@CurrentUser('id') userId: string) {
     return this.notificationsService.getUnreadCount(userId);
   }

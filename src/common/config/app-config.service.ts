@@ -164,6 +164,12 @@ export class AppConfigService {
     return Number(this.config.get('PLATFORM_FEE_PERCENT')) || 20;
   }
 
+  get kycRejectionCooldownHours(): number {
+    const raw = this.config.get('KYC_REJECTION_COOLDOWN_HOURS');
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 24;
+  }
+
   /**
    * Type-safe arbitrary config reader fallback.
    */
