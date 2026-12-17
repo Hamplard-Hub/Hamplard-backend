@@ -39,20 +39,70 @@ export class CertificateShareService {
     }
     this.assertNotRevoked(certificate);
 
-    const share = await this.prisma.certificateShare.upsert({
+    // If a disabled share record already exists for this certificate, replace it
+    // with a fresh token so the student gets a new link (never reactivate the old one).
+    const existing = await this.prisma.certificateShare.findUnique({
       where: { certificateId },
-      create: {
-        certificateId,
-        token: randomBytes(24).toString('base64url'),
-      },
-      update: {},
     });
+
+    let share: { id: string; token: string; viewCount: number };
+
+    if (existing?.isDisabled) {
+      // Delete the disabled record and create a brand-new one with a fresh token.
+      await this.prisma.certificateShare.delete({ where: { id: existing.id } });
+      share = await this.prisma.certificateShare.create({
+        data: {
+          certificateId,
+          token: randomBytes(24).toString('base64url'),
+        },
+      });
+    } else {
+      share = await this.prisma.certificateShare.upsert({
+        where: { certificateId },
+        create: {
+          certificateId,
+          token: randomBytes(24).toString('base64url'),
+        },
+        update: {},
+      });
+    }
 
     return this.buildShareResponse(certificate, share.token, share.viewCount);
   }
 
+  /**
+   * Disables the active public share token for the student's certificate.
+   * After revocation, `GET /certificates/share/:token` returns 404.
+   * Re-sharing via `POST /certificates/:id/share` issues a fresh token.
+   */
+  async revokeShareLink(certificateId: string, studentId: string) {
+    const certificate = await this.prisma.certificate.findUnique({
+      where: { id: certificateId },
+    });
+
+    if (!certificate) throw new NotFoundException('Certificate not found');
+    if (certificate.studentId !== studentId) {
+      throw new ForbiddenException('You can only revoke your own certificate share');
+    }
+
+    const share = await this.prisma.certificateShare.findUnique({
+      where: { certificateId },
+    });
+
+    if (!share || share.isDisabled) {
+      throw new NotFoundException('No active share link found for this certificate');
+    }
+
+    await this.prisma.certificateShare.update({
+      where: { id: share.id },
+      data: { isDisabled: true, revokedAt: new Date() },
+    });
+
+    return { revoked: true, certificateId };
+  }
+
   async getShareMetadata(token: string) {
-    const share = await this.findShare(token);
+    const share = await this.findActiveShare(token);
     this.assertNotRevoked(share.certificate);
 
     return this.buildShareResponse(
@@ -63,7 +113,7 @@ export class CertificateShareService {
   }
 
   async renderSharePage(token: string) {
-    const share = await this.findShare(token);
+    const share = await this.findActiveShare(token);
     this.assertNotRevoked(share.certificate);
 
     const updatedShare = await this.prisma.certificateShare.update({
@@ -82,7 +132,12 @@ export class CertificateShareService {
     return { ...data, html: this.buildHtml(data) };
   }
 
-  private async findShare(token: string) {
+  /**
+   * Finds a share record by token, throwing NotFoundException for missing
+   * records AND for records where isDisabled = true (revoked links must
+   * appear identical to unknown tokens to prevent token enumeration).
+   */
+  private async findActiveShare(token: string) {
     const share = await this.prisma.certificateShare.findUnique({
       where: { token },
       include: {
@@ -94,7 +149,9 @@ export class CertificateShareService {
         },
       },
     });
-    if (!share) throw new NotFoundException('Certificate share link not found');
+    if (!share || share.isDisabled) {
+      throw new NotFoundException('Certificate share link not found');
+    }
     return share;
   }
 
