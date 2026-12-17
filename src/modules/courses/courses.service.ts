@@ -798,12 +798,46 @@ export class CoursesService {
       throw new ConflictException('A course cannot be its own prerequisite');
     }
 
+    // Validate all supplied IDs exist before touching the DB.
+    if (uniqueIds.length) {
+      const found = await this.prisma.course.findMany({
+        where: { id: { in: uniqueIds } },
+        select: { id: true },
+      });
+      const foundIds = new Set(found.map((c) => c.id));
+      const unknown = uniqueIds.filter((id) => !foundIds.has(id));
+      if (unknown.length) {
+        throw new BadRequestException(
+          `Unknown prerequisite course IDs: ${unknown.join(', ')}`,
+        );
+      }
+    }
+
     await this.prisma.$transaction(async (tx) => {
       await tx.coursePrerequisite.deleteMany({ where: { courseId } });
       if (uniqueIds.length) {
         await tx.coursePrerequisite.createMany({
           data: uniqueIds.map((prerequisiteId) => ({ courseId, prerequisiteId })),
         });
+      }
+
+      // Build the full graph (all edges except the ones we just deleted for
+      // this course, plus the new ones) and check for cycles.
+      const otherEdges = await tx.coursePrerequisite.findMany({
+        where: { courseId: { not: courseId } },
+        select: { courseId: true, prerequisiteId: true },
+      });
+      const proposedEdges = uniqueIds.map((prerequisiteId) => ({
+        courseId,
+        prerequisiteId,
+      }));
+      const allEdges = [...otherEdges, ...proposedEdges];
+
+      const cycle = this.findCycle(allEdges);
+      if (cycle) {
+        throw new ConflictException(
+          `Circular prerequisite chain detected: ${cycle.join(' → ')}`,
+        );
       }
     });
 
