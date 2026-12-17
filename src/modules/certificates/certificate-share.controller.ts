@@ -1,5 +1,6 @@
 import {
   Controller,
+  Delete,
   Get,
   Header,
   HttpCode,
@@ -11,6 +12,9 @@ import {
 } from '@nestjs/common';
 import {
   ApiBearerAuth,
+  ApiNoContentResponse,
+  ApiNotFoundResponse,
+  ApiOkResponse,
   ApiOperation,
   ApiProduces,
   ApiTags,
@@ -30,12 +34,41 @@ export class CertificateShareController {
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Generate a share link for an earned certificate' })
+  @ApiOperation({
+    summary: 'Generate or refresh a public share link for an earned certificate',
+    description:
+      'Creates a share link the first time it is called. ' +
+      'If the previous link was revoked, issues a fresh token (the revoked token ' +
+      'remains invalid). Idempotent when no revocation has occurred.',
+  })
   generate(
     @Param('id') certificateId: string,
     @CurrentUser('id') studentId: string,
   ) {
     return this.certificateShareService.generateShareLink(
+      certificateId,
+      studentId,
+    );
+  }
+
+  @Delete(':id/share')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Revoke the active public share link for a certificate',
+    description:
+      'Disables the current share token so that anyone who visits the old ' +
+      'URL receives a 404. The student can generate a fresh link at any time ' +
+      'via POST /certificates/:id/share.',
+  })
+  @ApiOkResponse({ description: 'Share link revoked.' })
+  @ApiNotFoundResponse({ description: 'No active share link found.' })
+  revoke(
+    @Param('id') certificateId: string,
+    @CurrentUser('id') studentId: string,
+  ) {
+    return this.certificateShareService.revokeShareLink(
       certificateId,
       studentId,
     );

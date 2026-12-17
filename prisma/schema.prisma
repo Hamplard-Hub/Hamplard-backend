@@ -879,13 +879,16 @@ model CertificateShare {
   id            String    @id @default(uuid())
   certificateId String   @unique
   token         String    @unique
+  isDisabled    Boolean   @default(false)
   viewCount     Int       @default(0)
   lastViewedAt  DateTime?
+  revokedAt     DateTime?
   createdAt     DateTime  @default(now())
   updatedAt     DateTime  @updatedAt
 
   certificate Certificate @relation(fields: [certificateId], references: [id], onDelete: Cascade)
 
+  @@index([isDisabled])
   @@map("certificate_shares")
 }
 

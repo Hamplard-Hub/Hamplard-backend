@@ -8,7 +8,11 @@ import { NotificationType, UserRole } from '@prisma/client';
 import { QueueService } from '../../common/queue/queue.service';
 import { CronMonitorService } from '../cron-monitor/cron-monitor.service';
 import { UpdateNotificationPreferenceDto } from './dto/update-notification-preference.dto';
-import { getBooleanConfig } from '../../common/utils/config.utils';
+import { getBooleanConfig } from '../../common/config/env.util';
+import {
+  generateUnsubscribeToken,
+  verifyUnsubscribeToken,
+} from './unsubscribe-token';
 
 type ChannelState = { email: boolean; push: boolean; inApp: boolean };
 
@@ -177,8 +181,9 @@ export class NotificationsService {
     subject: string;
     text: string;
     type: NotificationType;
+    userId?: string;
   }) {
-    await this.sendEmail(data.to, data.subject, data.text, data.type);
+    await this.sendEmail(data.to, data.subject, data.text, data.type, data.userId);
     await this.prisma.notification.update({
       where: { id: data.notificationId },
       data: { emailSent: true },
@@ -337,6 +342,67 @@ export class NotificationsService {
     });
   }
 
+  // ─── Unsubscribe (issue #481) ───────────────────────────────────────────
+
+  /**
+   * Generate a signed unsubscribe token scoped to a user and notification type.
+   * The token is embedded in outgoing emails as an unsubscribe link.
+   */
+  generateUnsubscribeToken(userId: string, type: string): string {
+    const secret = this.unsubscribeSecret();
+    return generateUnsubscribeToken(userId, type, secret);
+  }
+
+  /**
+   * Verify a signed unsubscribe token and disable the matching notification
+   * channel for that user. Returns the updated preference record.
+   *
+   * Public endpoint — no authentication required.
+   */
+  async processUnsubscribeToken(token: string) {
+    const secret = this.unsubscribeSecret();
+
+    let payload: ReturnType<typeof verifyUnsubscribeToken>;
+    try {
+      payload = verifyUnsubscribeToken(token, secret);
+    } catch (err: any) {
+      if (err?.message === 'expired') {
+        throw new BadRequestException('Unsubscribe link has expired. Please re-request from your account settings.');
+      }
+      throw new BadRequestException('Invalid or tampered unsubscribe token.');
+    }
+
+    const { userId, type } = payload;
+
+    this.assertValidNotificationType(type as NotificationType);
+
+    const record = await this.prisma.notificationPreference.upsert({
+      where: { userId_type: { userId, type: type as NotificationType } },
+      update: { email: false },
+      create: {
+        userId,
+        type: type as NotificationType,
+        ...DEFAULT_CHANNEL_STATE,
+        email: false,
+      },
+    });
+
+    return { unsubscribed: true, userId, type, record };
+  }
+
+  /**
+   * Build the unsubscribe URL to embed in outgoing emails.
+   * Falls back gracefully when UNSUBSCRIBE_SECRET is not configured (no link).
+   */
+  buildUnsubscribeUrl(userId: string, type: string): string | null {
+    const secret = this.config.get<string>('UNSUBSCRIBE_SECRET');
+    if (!secret) return null;
+
+    const tok = generateUnsubscribeToken(userId, type, secret);
+    const apiBase = this.apiBaseUrl();
+    return `${apiBase}/notifications/unsubscribe?token=${encodeURIComponent(tok)}`;
+  }
+
   private static readonly DIGEST_BATCH_SIZE = 100;
 
   @Cron('0 0 8 * * *')
@@ -397,6 +463,7 @@ export class NotificationsService {
               subject: 'Your daily Hamplard digest',
               text: `You have ${unreadNotifications.length} unread updates.`,
               html,
+              ...this.buildListUnsubscribeHeaders(entry.userId, 'DIGEST', recipient),
             });
             await this.prisma.notification.updateMany({
               where: { id: { in: unreadNotifications.map((n) => n.id) } },
@@ -655,6 +722,7 @@ export class NotificationsService {
     subject: string,
     text: string,
     type: NotificationType,
+    userId?: string,
   ) {
     const platformName = this.config.get('PLATFORM_NAME', 'Hamplard');
     const emoji: Partial<Record<NotificationType, string>> = {
@@ -680,11 +748,19 @@ export class NotificationsService {
       PAYOUT_SCHEDULED: '📅',
     };
 
+    const unsubscribeUrl = userId ? this.buildUnsubscribeUrl(userId, type) : null;
+    const unsubscribeFooter = unsubscribeUrl
+      ? `<p style="margin-top:16px;"><a href="${this.escapeHtml(unsubscribeUrl)}" style="color:#999;font-size:12px;">Unsubscribe from these emails</a></p>`
+      : '';
+    const unsubscribeTextFooter = unsubscribeUrl
+      ? `\n\nTo stop receiving these emails: ${unsubscribeUrl}`
+      : '';
+
     await this.transporter.sendMail({
         from: this.config.get('EMAIL_FROM', 'noreply@hamplard.com'),
         to,
         subject: `${emoji[type] ?? '📬'} ${platformName} — ${subject}`,
-        text,
+        text: text + unsubscribeTextFooter,
         html: `
           <div style="font-family:sans-serif;max-width:600px;margin:0 auto;padding:24px;">
             <h2 style="color:#059669;">${this.escapeHtml(platformName)}</h2>
@@ -693,8 +769,56 @@ export class NotificationsService {
             <small style="color:#999;">
               You're receiving this because you have an account on ${this.escapeHtml(platformName)}.
             </small>
+            ${unsubscribeFooter}
           </div>
         `,
+        ...this.buildListUnsubscribeHeaders(userId ?? null, type, to),
     });
+  }
+
+  /**
+   * Build RFC 2369-compliant `List-Unsubscribe` and `List-Unsubscribe-Post`
+   * headers for outgoing emails. When UNSUBSCRIBE_SECRET is not configured,
+   * returns an empty object so the headers are simply omitted.
+   */
+  private buildListUnsubscribeHeaders(
+    userId: string | null,
+    type: string,
+    recipientEmail: string,
+  ): Record<string, string> {
+    if (!userId) return {};
+    const url = this.buildUnsubscribeUrl(userId, type);
+    if (!url) return {};
+
+    // RFC 2369 mailto: fallback for clients that do not support HTTPS
+    const mailtoUnsub = `mailto:${this.config.get('EMAIL_FROM', 'noreply@hamplard.com')}?subject=unsubscribe&body=${encodeURIComponent(`${userId} ${type} ${recipientEmail}`)}`;
+
+    return {
+      'List-Unsubscribe': `<${url}>, <${mailtoUnsub}>`,
+      'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+    };
+  }
+
+  private unsubscribeSecret(): string {
+    const secret = this.config.get<string>('UNSUBSCRIBE_SECRET');
+    if (!secret) {
+      throw new BadRequestException(
+        'Unsubscribe functionality is not configured. Set the UNSUBSCRIBE_SECRET environment variable.',
+      );
+    }
+    return secret;
+  }
+
+  private apiBaseUrl(): string {
+    const configured = this.config.get<string>('PUBLIC_API_URL');
+    if (configured) return configured.replace(/\/$/, '');
+
+    const appBaseUrl = this.config
+      .get<string>('APP_BASE_URL', 'http://localhost:3000')
+      .replace(/\/$/, '');
+    const apiPrefix = this.config
+      .get<string>('API_PREFIX', 'api/v1')
+      .replace(/^\/+|\/+$/g, '');
+    return `${appBaseUrl}/${apiPrefix}`;
   }
 }
