@@ -1,5 +1,5 @@
-import { Body, Controller, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiBearerAuth, ApiDeprecated } from '@nestjs/swagger';
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
+import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { NotificationType } from '@prisma/client';
 import { NotificationsService } from './notifications.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
@@ -27,8 +27,11 @@ export class NotificationsController {
   }
 
   @Get('unread/count')
-  @ApiDeprecated('Use GET /notifications/unread-count instead. This alias will be removed in the next release.')
-  @ApiOperation({ summary: 'Get unread notification count for the authenticated user (deprecated alias)' })
+  @ApiOperation({
+    summary: 'Get unread notification count for the authenticated user (deprecated alias)',
+    description: 'Use GET /notifications/unread-count instead. This alias will be removed in the next release.',
+    deprecated: true,
+  })
   getUnreadCountAlias(@CurrentUser('id') userId: string) {
     return this.notificationsService.getUnreadCount(userId);
   }
@@ -53,6 +56,15 @@ export class NotificationsController {
     @Body('platform') platform?: string,
   ) {
     return this.notificationsService.registerDeviceToken(userId, token, platform);
+  }
+
+  @Delete('devices/:token')
+  @ApiOperation({
+    summary: 'Stop push notifications to one of the current user’s devices',
+    description: 'Safe to repeat. removed is false when the token is not registered to the caller.',
+  })
+  unregisterDeviceToken(@CurrentUser('id') userId: string, @Param('token') token: string) {
+    return this.notificationsService.unregisterDeviceToken(userId, token);
   }
 
   @Get('preferences')

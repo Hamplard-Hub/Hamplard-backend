@@ -5,9 +5,10 @@ import { EventsController } from './events.controller';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { EnrollmentsModule } from '../enrollments/enrollments.module';
 import { CoursesModule } from '../courses/courses.module';
+import { CertificatesModule } from '../certificates/certificates.module';
 
 @Module({
-  imports: [NotificationsModule, EnrollmentsModule, CoursesModule],
+  imports: [NotificationsModule, EnrollmentsModule, CoursesModule, CertificatesModule],
   providers: [EventsService],
   controllers: [EventsController],
   exports: [EventsService],

@@ -70,7 +70,7 @@ the current user.
 | `POST /lessons/:lessonId/questions`, `POST /questions/:id/answers`, `PATCH /answers/:id/best` | — | ✓* | ✓* | ✓* | ✓* | Best-answer action is limited by the service to the question author or admin |
 | `GET /lessons/:id`, `POST /lessons/:id/complete`, `PATCH /lessons/:id/progress`, `GET /lessons/courses/:courseId/drip-schedule` | — | ✓* | ✓* | ✓* | ✓* | Lesson content is checked for drip/enrollment access; progress is caller-scoped |
 | `POST /disputes`, `GET /disputes/my`, `GET /disputes/my/:id` | — | ✓* | ✓* | ✓* | ✓* | “My” routes are requester-scoped |
-| `POST /enrollments`, `GET /enrollments/my`, `GET /enrollments/:courseId`, `GET /enrollments/:courseId/check`, `GET /enrollments/:courseId/check-prerequisites` | — | ✓* | ✓* | ✓* | ✓* | Reads/checks use the current user's enrollment identity |
+| `POST /enrollments`, `GET /enrollments/my`, `GET /enrollments/:courseId`, `DELETE /enrollments/:courseId`, `GET /enrollments/:courseId/check`, `GET /enrollments/:courseId/check-prerequisites` | — | ✓* | ✓* | ✓* | ✓* | Reads/checks use the current user's enrollment identity |
 | `POST /refunds`, `GET /refunds/my`, `GET /refunds/:id` | — | ✓* | ✓* | ✓* | ✓* | Refund request/status access is owner-scoped; admin access is also supported by the service |
 | `GET /exams/course/:courseId`, `GET /exams/:id/eligibility`, `POST /exams/:id/submit`, `GET /exams/:id/history` | — | ✓* | ✓* | ✓* | ✓* | Eligibility, attempts, and history are enrollment/user-scoped |
 | `GET /quizzes/lessons/:lessonId/questions`, `GET /quizzes/questions/:id` | — | ✓ | ✓ | ✓ | ✓ | Authenticated quiz-question reads |
@@ -78,7 +78,7 @@ the current user.
 | `GET /invoices/my`, `GET /invoices/:id/download` | — | ✓* | ✓* | ✓* | ✓* | Invoice owner or admin |
 | `GET /payouts/instructor/:instructorId`, `GET /payouts/instructor/:instructorId/balance`, `GET /payouts/instructor/:instructorId/statement` | — | ✓* | ✓* | — | ✓* | Service permits the named instructor or an admin |
 | `POST /moderation/flags` | — | ✓ | ✓ | ✓ | ✓ | Authenticated users may submit flags |
-| `GET /notifications`, `GET /notifications/unread-count`, `GET /notifications/unread/count`, `PATCH /notifications/:id/read`, `PATCH /notifications/read-all`, `POST /notifications/devices/register`, `GET /notifications/preferences`, `PATCH /notifications/preferences/:type`, `PATCH /notifications/digest-preference` | — | ✓* | ✓* | ✓* | ✓* | All notification state belongs to the caller |
+| `GET /notifications`, `GET /notifications/unread-count`, `GET /notifications/unread/count`, `PATCH /notifications/:id/read`, `PATCH /notifications/read-all`, `POST /notifications/devices/register`, `DELETE /notifications/devices/:token`, `GET /notifications/preferences`, `PATCH /notifications/preferences/:type`, `PATCH /notifications/digest-preference` | — | ✓* | ✓* | ✓* | ✓* | All notification state belongs to the caller |
 | `POST /live-sessions`, `PATCH /live-sessions/:id`, `DELETE /live-sessions/:id`, `POST /live-sessions/:id/rsvp`, `DELETE /live-sessions/:id/rsvp` | — | ✓* | ✓* | ✓* | ✓* | The live-session service checks host/attendee ownership and eligibility |
 | `POST /privacy/account/deactivate`, `POST /privacy/account/reactivate`, `DELETE /privacy/account` | — | ✓* | ✓* | ✓* | ✓* | Operates on the authenticated account |
 | `POST /privacy/data-exports`, `GET /privacy/data-exports`, `GET /privacy/data-exports/:jobId`, `GET /privacy/data-exports/:jobId/download` | — | ✓* | ✓* | ✓* | ✓* | Export jobs and downloads are caller-scoped |
@@ -111,6 +111,7 @@ listed.
 | `POST /lessons/modules`, `POST /lessons`, `PATCH /lessons/modules/:moduleId`, `DELETE /lessons/modules/:moduleId`, `PATCH /lessons/courses/:courseId/reorder`, `PATCH /lessons/:id`, `DELETE /lessons/:id`, `PATCH /lessons/:id/thumbnail`, `POST /lessons/courses/:courseId/drip-schedule`, `PATCH /lessons/:id/drip-schedule`, `POST /lessons/enrollments/:enrollmentId/drip-override` | — | — | ✓* | — | ✓ | Instructor must own the course; admin override |
 | `POST /quizzes/lessons/:lessonId/questions`, `PATCH /quizzes/questions/:id`, `DELETE /quizzes/questions/:id`, `PATCH /quizzes/lessons/:lessonId/questions/reorder` | — | — | ✓* | — | ✓ | Instructor owns the course/lesson; admin override |
 | `POST /uploads/course-asset`, `POST /uploads/lesson-video` | — | — | ✓* | — | ✓ | Controller verifies course ownership; admin override |
+| `GET /payouts/schedule`, `PUT /payouts/schedule` | — | — | ✓* | — | — | Instructor's own payout schedule |
 | `POST /kyc/submit`, `GET /kyc/my`, `GET /kyc/my/status` | — | — | ✓* | — | — | Instructor's own KYC submissions |
 | `GET /reports/engagement` | — | — | ✓* | — | ✓ | Instructor report is scoped to own courses; admin may query across courses |
 
@@ -133,7 +134,7 @@ listed.
 | `GET /kyc`, `GET /kyc/:id`, `POST /kyc/:id/review`, `POST /kyc/:id/revoke` | — | — | — | — | ✓ | Admin role required |
 | `POST /learning-paths`, `PATCH /learning-paths/:id`, `DELETE /learning-paths/:id`, `PUT /learning-paths/:id/courses`, `POST /learning-paths/:id/publish`, `POST /learning-paths/:id/unpublish` | — | — | — | — | ✓ | Admin role required |
 | `GET /notifications/sms/:id/status`, `POST /notifications/sms/send`, `POST /privacy/data-exports/cleanup` | — | — | — | — | ✓ | Admin role required; SMS callbacks are separately signature-verified |
-| `POST /payouts`, `PATCH /payouts/:id/status` | — | — | — | — | ✓ | Admin role required |
+| `POST /payouts`, `PATCH /payouts/:id/status`, `GET /payouts/instructor/:instructorId/schedule` | — | — | — | — | ✓ | Admin role required |
 | `GET /referrals/rules`, `PATCH /referrals/rules`, `GET /reports/admin`, `GET /reports/admin/top-targets`, `GET /reports/admin/target/:targetType/:targetId/count`, `GET /reports/admin/:id`, `PATCH /reports/admin/:id/status` | — | — | — | — | ✓ | Admin role required |
 | `GET /reports/instructors/:instructorId/performance`, `GET /reports/revenue`, `GET /reports/top-courses`, `POST /search/reindex` | — | — | — | — | ✓ | Admin role required |
 | `DELETE /courses/:courseId/reviews/:reviewId` | — | — | — | — | ✓ | Admin moderation action |
@@ -145,7 +146,7 @@ listed.
 
 | Endpoint(s) | Anonymous | Student | Instructor-owner | Instructor-other | Admin | Ownership / condition |
 |---|---:|---:|---:|---:|---:|---|
-| `GET /learning-paths`, `GET /learning-paths/:id`, `GET /learning-paths/:id/progress` | — | ✓* | ✓* | ✓* | ✓* | Progress and enrollment details are user-scoped |
+| `GET /learning-paths`, `GET /learning-paths/my`, `GET /learning-paths/:id`, `POST /learning-paths/:id/enroll`, `GET /learning-paths/:id/progress`, `GET /learning-paths/:id/certificate/download` | — | ✓* | ✓* | ✓* | ✓* | Progress and enrollment details are user-scoped |
 | `GET /tags`, `GET /tags/course/:courseId`, `GET /tags/:id` | — | ✓ | ✓ | ✓ | ✓ | JWT and RolesGuard require one of the three defined roles |
 
 ## Role and ownership source

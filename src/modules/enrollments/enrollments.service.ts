@@ -6,7 +6,7 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { InvoicesService } from '../invoices/invoices.service';
 import { ReferralsService } from '../referrals/referrals.service';
-import { NotificationType, CourseStatus, Prisma } from '@prisma/client';
+import { NotificationType, CourseStatus, EnrollmentStatus, Prisma } from '@prisma/client';
 import { FraudDetectionService, FraudCheckResult } from './fraud-detection.service';
 import { DripScheduleService } from '../lessons/drip-schedule.service';
 import { StellarService } from '../../common/stellar/stellar.service';
@@ -146,7 +146,7 @@ export class EnrollmentsService {
         await this.checkoutQuotes.consumeWithinTransaction(tx, quote, studentId, newEnrollment.id);
 
         // Remove any matching wishlist item now that the student owns the course (issue #450)
-        await tx.wishlist.deleteMany({
+        await tx.wishlistItem.deleteMany({
           where: { studentId, courseId },
         });
 
@@ -385,7 +385,7 @@ export class EnrollmentsService {
 
     // Remove any matching wishlist item now that the student owns the course (issue #450)
     try {
-      await this.prisma.wishlist.deleteMany({
+      await this.prisma.wishlistItem.deleteMany({
         where: { studentId, courseId },
       });
     } catch (error) {
@@ -454,6 +454,56 @@ export class EnrollmentsService {
     } catch (error) {
       this.logger.error(`Drip schedule initialization failed for enrollment ${enrollment.id}`, error.message);
     }
+  }
+
+  /**
+   * Student leaves a course they did not pay for. Paid enrollments go through
+   * the refund flow. Completed ones stay, because prerequisites and learning
+   * paths depend on them.
+   */
+  async unenroll(studentId: string, courseId: string) {
+    const enrollment = await this.prisma.enrollment.findUnique({
+      where: { studentId_courseId: { studentId, courseId } },
+      select: { id: true, status: true, amountPaid: true },
+    });
+    if (!enrollment) throw new NotFoundException('Enrollment not found');
+
+    if (Number(enrollment.amountPaid) > 0) {
+      // HttpExceptionFilter only returns the message, so it carries the next step.
+      throw new ConflictException(
+        'This is a paid enrollment. To cancel it, request a refund with ' +
+          `POST /refunds using enrollmentId ${enrollment.id}`,
+      );
+    }
+    if (enrollment.status === EnrollmentStatus.COMPLETED) {
+      throw new ConflictException('You cannot leave a course you have completed');
+    }
+
+    const enrollmentId = enrollment.id;
+    await this.prisma.$transaction(async (tx) => {
+      // These foreign keys block the delete. The refund and invoice rows can
+      // only be for 0 USDC here.
+      await tx.lessonProgress.deleteMany({ where: { enrollmentId } });
+      await tx.refund.deleteMany({ where: { enrollmentId } });
+      await tx.invoice.deleteMany({ where: { enrollmentId } });
+
+      // Re-check the status so a concurrent request or completion rolls back
+      // instead of decrementing the counter twice.
+      const { count } = await tx.enrollment.deleteMany({
+        where: { id: enrollmentId, status: { not: EnrollmentStatus.COMPLETED } },
+      });
+      if (count === 0) {
+        throw new ConflictException('This enrollment has changed. Reload it and try again');
+      }
+
+      await tx.course.updateMany({
+        where: { id: courseId, totalEnrollments: { gt: 0 } },
+        data: { totalEnrollments: { decrement: 1 } },
+      });
+    });
+
+    this.logger.log(`Student ${studentId} left course ${courseId}`);
+    return { unenrolled: true, courseId };
   }
 
   async findByStudent(studentId: string, page = 1, limit = 20) {

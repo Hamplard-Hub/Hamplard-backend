@@ -139,9 +139,9 @@ describe('AuthController', () => {
       accessToken: 'refreshed',
     });
     expect(authService.refresh).toHaveBeenCalledWith('refresh');
-    controller.logout('user-1', 'jti-1');
+    controller.logout('user-1', 'jti-1', { deviceToken: 'device-token-1' });
     controller.logoutAll('user-1');
-    expect(authService.logout).toHaveBeenCalledWith('user-1', 'jti-1');
+    expect(authService.logout).toHaveBeenCalledWith('user-1', 'jti-1', 'device-token-1');
     expect(authService.logoutAll).toHaveBeenCalledWith('user-1');
   });
 

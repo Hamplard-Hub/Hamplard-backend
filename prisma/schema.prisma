@@ -351,6 +351,8 @@ model User {
   courseDrafts        CourseDraft[]         @relation("InstructorCourseDrafts")
   refreshTokens       RefreshToken[]
   learningPathsCreated LearningPath[]       @relation("LearningPathCreator")
+  learningPathEnrollments  LearningPathEnrollment[]
+  learningPathCertificates LearningPathCertificate[]
   phoneOtps            PhoneOtp[]           @relation("UserPhoneOtps")
   sessions            Session[]             @relation("UserSessions")
   badgesEarned        StudentBadge[]
@@ -1913,8 +1915,10 @@ model LearningPath {
   updatedAt    DateTime           @updatedAt
 
   // Relations
-  createdBy User                 @relation("LearningPathCreator", fields: [createdById], references: [id])
-  courses   LearningPathCourse[]
+  createdBy    User                 @relation("LearningPathCreator", fields: [createdById], references: [id])
+  courses      LearningPathCourse[]
+  enrollments  LearningPathEnrollment[]
+  certificates LearningPathCertificate[]
 
   @@index([status])
   @@index([createdById])
@@ -1936,6 +1940,41 @@ model LearningPathCourse {
   @@index([pathId])
   @@index([courseId])
   @@map("learning_path_courses")
+}
+
+// A path the student has started. Course access still comes from Enrollment.
+model LearningPathEnrollment {
+  id          String    @id @default(uuid())
+  studentId   String
+  pathId      String
+  enrolledAt  DateTime  @default(now())
+  completedAt DateTime? // set when the path certificate is issued
+
+  // Relations
+  student User         @relation(fields: [studentId], references: [id])
+  path    LearningPath @relation(fields: [pathId], references: [id], onDelete: Cascade)
+
+  @@unique([studentId, pathId])
+  // "My paths" lists a student's started paths newest first.
+  @@index([studentId, enrolledAt])
+  @@index([pathId])
+  @@map("learning_path_enrollments")
+}
+
+model LearningPathCertificate {
+  id        String   @id
+  studentId String
+  pathId    String?  // null once the path is deleted; the certificate is kept
+  pathTitle String   // title at the time of issue
+  issuedAt  DateTime @default(now())
+
+  // Relations
+  student User          @relation(fields: [studentId], references: [id])
+  path    LearningPath? @relation(fields: [pathId], references: [id], onDelete: SetNull)
+
+  @@unique([studentId, pathId])
+  @@index([pathId])
+  @@map("learning_path_certificates")
 }
 
 // ============================================================

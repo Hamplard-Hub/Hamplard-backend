@@ -7,6 +7,7 @@ import { CaptchaService } from './captcha.service';
 import { IsString, IsNotEmpty, IsOptional, IsIn } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 import { LinkWalletNonceDto, LinkWalletVerifyDto } from './dto/link-wallet.dto';
+import { LogoutDto } from './dto/logout.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { PrismaService } from '../../common/prisma/prisma.service';
@@ -103,9 +104,16 @@ export class AuthController {
   @Post('logout')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Log out this session and revoke its refresh-token family' })
-  logout(@CurrentUser('id') userId: string, @CurrentUser('jti') jti?: string) {
-    return this.authService.logout(userId, jti);
+  @ApiOperation({
+    summary: 'Log out this session and revoke its refresh-token family',
+    description: 'Send deviceToken to also stop push notifications to this device.',
+  })
+  logout(
+    @CurrentUser('id') userId: string,
+    @CurrentUser('jti') jti?: string,
+    @Body() dto?: LogoutDto,
+  ) {
+    return this.authService.logout(userId, jti, dto?.deviceToken);
   }
 
   @Post('logout-all')

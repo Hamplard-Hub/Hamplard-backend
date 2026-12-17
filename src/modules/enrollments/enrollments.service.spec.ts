@@ -154,6 +154,7 @@ describe('EnrollmentsService', () => {
             }),
         },
         course: { update: jest.fn().mockResolvedValue(mockCourse) },
+        wishlistItem: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
       };
 
       mockPrisma.$transaction.mockImplementation(async (callback) => {
@@ -202,6 +203,7 @@ describe('EnrollmentsService', () => {
               }),
           },
           course: { update: jest.fn().mockResolvedValue(mockCourse) },
+          wishlistItem: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
         };
         return callback(mockTx);
       });
@@ -234,6 +236,7 @@ describe('EnrollmentsService', () => {
               }),
           },
           course: { update: jest.fn().mockResolvedValue(mockCourse) },
+          wishlistItem: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
         };
         return callback(mockTx);
       });
@@ -275,6 +278,7 @@ describe('EnrollmentsService', () => {
               }),
           },
           course: { update: jest.fn().mockResolvedValue(mockCourse) },
+          wishlistItem: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
         };
         return callback(mockTx);
       });
@@ -327,6 +331,7 @@ describe('EnrollmentsService', () => {
         }),
       },
       course: { update: jest.fn().mockResolvedValue({}) },
+      wishlistItem: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
     };
     mockPrisma.$transaction.mockImplementation((callback: any) => callback(tx));
     mockFraudDetectionService.processFraudCheck.mockResolvedValue({
@@ -348,6 +353,77 @@ describe('EnrollmentsService', () => {
       }),
       { userId: 'student-1', source: 'server' },
     );
+  });
+
+  describe('unenroll', () => {
+    const tx = {
+      lessonProgress: { deleteMany: jest.fn() },
+      refund: { deleteMany: jest.fn() },
+      invoice: { deleteMany: jest.fn() },
+      enrollment: { deleteMany: jest.fn() },
+      course: { updateMany: jest.fn() },
+    };
+    const givenEnrollment = (overrides = {}) =>
+      mockPrisma.enrollment.findUnique.mockResolvedValue({
+        id: 'enrollment-1',
+        status: 'ACTIVE',
+        amountPaid: new Prisma.Decimal(0),
+        ...overrides,
+      });
+
+    beforeEach(() => {
+      mockPrisma.$transaction.mockImplementation((callback: any) => callback(tx));
+      tx.enrollment.deleteMany.mockResolvedValue({ count: 1 });
+    });
+
+    it('deletes a free enrollment with its dependents and decrements the course counter', async () => {
+      givenEnrollment();
+
+      await expect(service.unenroll('student-1', 'course-1')).resolves.toEqual({
+        unenrolled: true,
+        courseId: 'course-1',
+      });
+
+      const where = { enrollmentId: 'enrollment-1' };
+      expect(tx.lessonProgress.deleteMany).toHaveBeenCalledWith({ where });
+      expect(tx.refund.deleteMany).toHaveBeenCalledWith({ where });
+      expect(tx.invoice.deleteMany).toHaveBeenCalledWith({ where });
+      expect(tx.course.updateMany).toHaveBeenCalledWith({
+        where: { id: 'course-1', totalEnrollments: { gt: 0 } },
+        data: { totalEnrollments: { decrement: 1 } },
+      });
+    });
+
+    it('sends paid enrollments to the refund flow', async () => {
+      givenEnrollment({ amountPaid: new Prisma.Decimal('0.01') });
+
+      const error = await service.unenroll('student-1', 'course-1').catch((e) => e);
+
+      expect(error).toBeInstanceOf(ConflictException);
+      expect(error.message).toContain('POST /refunds using enrollmentId enrollment-1');
+      expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('keeps completed courses', async () => {
+      givenEnrollment({ status: 'COMPLETED' });
+
+      await expect(service.unenroll('student-1', 'course-1')).rejects.toThrow(ConflictException);
+      expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('does not decrement the counter when a concurrent request won', async () => {
+      givenEnrollment();
+      tx.enrollment.deleteMany.mockResolvedValue({ count: 0 });
+
+      await expect(service.unenroll('student-1', 'course-1')).rejects.toThrow(ConflictException);
+      expect(tx.course.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('returns 404 when the student is not enrolled', async () => {
+      mockPrisma.enrollment.findUnique.mockResolvedValue(null);
+
+      await expect(service.unenroll('student-1', 'course-1')).rejects.toThrow(NotFoundException);
+    });
   });
 
   describe('verifyPaymentTransaction', () => {

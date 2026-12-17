@@ -6,7 +6,9 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
-import { LearningPathStatus, Prisma } from '@prisma/client';
+import { EnrollmentStatus, LearningPathStatus, Prisma } from '@prisma/client';
+import { buildPaginationMeta, normalizePagination } from '../../common/dto/pagination.dto';
+import { PathCertificatesService } from '../certificates/path-certificates.service';
 import { CreatePathDto } from './dto/create-path.dto';
 import { UpdatePathDto } from './dto/update-path.dto';
 
@@ -14,7 +16,10 @@ import { UpdatePathDto } from './dto/update-path.dto';
 export class LearningPathsService {
   private readonly logger = new Logger(LearningPathsService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly pathCertificates: PathCertificatesService,
+  ) {}
 
   // ----------------------------------------------------------
   // HELPERS
@@ -309,6 +314,102 @@ export class LearningPathsService {
     await this.prisma.learningPath.delete({ where: { id } });
     this.logger.log(`Learning path deleted: "${path.title}" (${id})`);
     return { message: `Learning path "${path.title}" deleted successfully` };
+  }
+
+  // ----------------------------------------------------------
+  // STUDENT ENROLLMENT IN A PATH
+  // ----------------------------------------------------------
+
+  /**
+   * Starts a path for a student. Idempotent: starting it again returns the same
+   * enrollment. The certificate is issued right away when the student had
+   * already completed every course.
+   */
+  async enroll(pathId: string, studentId: string) {
+    const path = await this.prisma.learningPath.findUnique({
+      where: { id: pathId },
+      select: { status: true },
+    });
+    if (path?.status !== LearningPathStatus.PUBLISHED) {
+      throw new NotFoundException(`Learning path ${pathId} not found`);
+    }
+
+    const enrollment = await this.prisma.learningPathEnrollment.upsert({
+      where: { studentId_pathId: { studentId, pathId } },
+      create: { studentId, pathId },
+      update: {},
+    });
+    const certificate = await this.pathCertificates.issueIfCompleted(studentId, pathId);
+
+    return {
+      ...enrollment,
+      completedAt: certificate?.issuedAt ?? null,
+      certificate,
+    };
+  }
+
+  /** The paths a student has started, newest first, with progress for each. */
+  async findMine(studentId: string, requestedPage?: number, requestedLimit?: number) {
+    const { page, limit, skip } = normalizePagination(requestedPage, requestedLimit);
+    const where: Prisma.LearningPathEnrollmentWhereInput = { studentId };
+
+    const [enrollments, total] = await Promise.all([
+      this.prisma.learningPathEnrollment.findMany({
+        where,
+        orderBy: { enrolledAt: 'desc' },
+        skip,
+        take: limit,
+        include: {
+          path: {
+            select: {
+              id: true,
+              title: true,
+              slug: true,
+              description: true,
+              thumbnailUrl: true,
+              status: true,
+              courses: { select: { courseId: true } },
+              certificates: {
+                where: { studentId },
+                select: { id: true, issuedAt: true },
+              },
+            },
+          },
+        },
+      }),
+      this.prisma.learningPathEnrollment.count({ where }),
+    ]);
+
+    const courseIds = [
+      ...new Set(enrollments.flatMap((e) => e.path.courses.map((c) => c.courseId))),
+    ];
+    const completed = await this.prisma.enrollment.findMany({
+      where: {
+        studentId,
+        courseId: { in: courseIds },
+        status: EnrollmentStatus.COMPLETED,
+      },
+      select: { courseId: true },
+    });
+    const completedIds = new Set(completed.map((e) => e.courseId));
+
+    const data = enrollments.map(({ enrolledAt, completedAt, path }) => {
+      const { courses, certificates, ...details } = path;
+      const completedCount = courses.filter((c) => completedIds.has(c.courseId)).length;
+      return {
+        path: details,
+        enrolledAt,
+        completedAt,
+        totalCourses: courses.length,
+        completedCount,
+        percentComplete: courses.length
+          ? Math.round((completedCount / courses.length) * 100)
+          : 0,
+        certificate: certificates[0] ?? null,
+      };
+    });
+
+    return { data, meta: buildPaginationMeta(total, page, limit) };
   }
 
   // ----------------------------------------------------------
