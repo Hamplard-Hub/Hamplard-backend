@@ -138,48 +138,66 @@ export class LiveSessionsService {
 
   /**
    * RSVP to a live session.
+   *
+   * The capacity check and RSVP insert run inside a single serializable
+   * transaction so concurrent requests cannot overbook the session.
    */
   async rsvpToSession(user: any, sessionId: string) {
-    const session = await this.prisma.liveSession.findUnique({
-      where: { id: sessionId },
-      include: {
-        rsvps: true,
-      },
-    });
+    try {
+      return await this.prisma.$transaction(
+        async (tx) => {
+          // Lock the session row so concurrent RSVPs serialize on capacity.
+          const lockedRows = await tx.$queryRaw<
+            Array<{ id: string; capacity: number; courseId: string }>
+          >`SELECT id, capacity, "courseId" FROM live_sessions WHERE id = ${sessionId} FOR UPDATE`;
 
-    if (!session) {
-      throw new NotFoundException('Live session not found');
-    }
+          const locked = lockedRows[0];
+          if (!locked) {
+            throw new NotFoundException('Live session not found');
+          }
 
-    // Verify enrollment
-    const enrollment = await this.prisma.enrollment.findUnique({
-      where: {
-        studentId_courseId: {
-          studentId: user.id,
-          courseId: session.courseId,
+          // Verify enrollment
+          const enrollment = await tx.enrollment.findUnique({
+            where: {
+              studentId_courseId: {
+                studentId: user.id,
+                courseId: locked.courseId,
+              },
+            },
+          });
+
+          if (!enrollment) {
+            throw new ForbiddenException(
+              'Only enrolled students can RSVP to live sessions',
+            );
+          }
+
+          // Check capacity
+          const rsvpCount = await tx.liveSessionRsvp.count({
+            where: { sessionId },
+          });
+
+          if (rsvpCount >= locked.capacity) {
+            throw new ConflictException('Live session is full');
+          }
+
+          return tx.liveSessionRsvp.create({
+            data: {
+              sessionId,
+              studentId: user.id,
+            },
+          });
         },
-      },
-    });
-
-    if (!enrollment) {
-      throw new ForbiddenException('Only enrolled students can RSVP to live sessions');
+        {
+          isolationLevel: 'Serializable',
+        },
+      );
+    } catch (error: any) {
+      if (error?.code === 'P2002') {
+        throw new ConflictException('You have already RSVPed to this live session');
+      }
+      throw error;
     }
-
-    // Check capacity
-    const rsvpCount = await this.prisma.liveSessionRsvp.count({
-      where: { sessionId },
-    });
-
-    if (rsvpCount >= session.capacity) {
-      throw new ConflictException('Live session is full');
-    }
-
-    return this.prisma.liveSessionRsvp.create({
-      data: {
-        sessionId,
-        studentId: user.id,
-      },
-    });
   }
 
   /**

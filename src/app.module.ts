@@ -36,6 +36,9 @@ import { PayoutsModule }      from './modules/payouts/payouts.module';
 import { ReportsModule }      from './modules/reports/reports.module';
 import { ReviewsModule }      from './modules/reviews/reviews.module';
 import { AdminModule }        from './modules/admin/admin.module';
+// Issue #459 — ModerationModule is the single registered reporting/moderation
+// workflow and queue. The legacy abuse-report endpoints (ReportsController)
+// have been removed/redirected to /moderation/flags.
 import { ModerationModule }   from './modules/moderation/moderation.module';
 import { GamificationModule } from './modules/gamification/gamification.module';
 import { SearchModule } from './modules/search/search.module';
@@ -92,6 +95,8 @@ import { CronMonitorModule }  from './modules/cron-monitor/cron-monitor.module';
     ExamsModule,
     LiveSessionsModule,
     PayoutsModule,
+    // Issue #459 — ReportsModule is retained only for the unrelated
+    // analytics/report controllers; abuse reporting lives in ModerationModule.
     ReportsModule,
     ReviewsModule,
     AdminModule,

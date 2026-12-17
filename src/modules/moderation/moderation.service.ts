@@ -212,4 +212,101 @@ export class ModerationService {
       totalPages: Math.ceil(total / limit),
     };
   }
+
+  /**
+   * Reporter-facing: list reports submitted by the given user.
+   * Consolidated from the legacy ReportsService (issue #459).
+   */
+  async listMyReports(
+    reporterId: string,
+    query: {
+      status?: ReportStatus;
+      targetType?: ReportTargetType;
+      page?: number;
+      limit?: number;
+    } = {},
+  ) {
+    const page = query.page && query.page > 0 ? query.page : 1;
+    const limit = query.limit && query.limit > 0 ? query.limit : 10;
+    const skip = (page - 1) * limit;
+
+    const where: any = { reporterId };
+    if (query.status) where.status = query.status;
+    if (query.targetType) where.targetType = query.targetType;
+
+    const [reports, total] = await Promise.all([
+      this.prisma.abuseReport.findMany({
+        where,
+        skip,
+        take: limit,
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.abuseReport.count({ where }),
+    ]);
+
+    return {
+      data: reports,
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit),
+    };
+  }
+
+  /**
+   * Reporter-facing: get a single report owned by the given user.
+   */
+  async getMyReport(reporterId: string, reportId: string) {
+    const report = await this.prisma.abuseReport.findFirst({
+      where: { id: reportId, reporterId },
+    });
+    if (!report) {
+      throw new NotFoundException(`Report with ID ${reportId} not found`);
+    }
+    return report;
+  }
+
+  /**
+   * Aggregated open-report counts per target, used by the moderation dashboard.
+   */
+  async getTargetCounts(targetType?: ReportTargetType) {
+    const where: any = {
+      status: { in: [ReportStatus.PENDING, ReportStatus.UNDER_REVIEW] },
+    };
+    if (targetType) where.targetType = targetType;
+
+    const groups = await this.prisma.abuseReport.groupBy({
+      by: ['targetType', 'targetId'],
+      where,
+      _count: { _all: true },
+    });
+
+    return groups
+      .map((g) => ({
+        targetType: g.targetType,
+        targetId: g.targetId,
+        count: (g as any)._count?._all ?? 0,
+      }))
+      .sort((a, b) => b.count - a.count);
+  }
+
+  /**
+   * Top reported targets across the moderation queue.
+   */
+  async getTopReportedTargets(limit = 10, targetType?: ReportTargetType) {
+    const counts = await this.getTargetCounts(targetType);
+    return counts.slice(0, limit > 0 ? limit : 10);
+  }
+
+  /**
+   * Admin status update on a report (legacy ReportsService capability).
+   * Delegates to resolveFlag so side effects stay in one place.
+   */
+  async updateReportStatus(
+    reportId: string,
+    adminId: string,
+    dto: ResolveFlagDto,
+  ) {
+    return this.resolveFlag(reportId, adminId, dto);
+  }
 }
