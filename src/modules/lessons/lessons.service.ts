@@ -129,11 +129,7 @@ export class LessonsService {
       },
     });
 
-    // Update totalLessons on the course
-    await this.prisma.course.update({
-      where: { id: module.courseId },
-      data: { totalLessons: { increment: 1 } },
-    });
+    await this.recomputeCourseCounters(module.courseId);
 
     return lesson;
   }
@@ -197,7 +193,7 @@ export class LessonsService {
     await this.prisma.$transaction(async (tx) => {
       await this.purgeLessons(tx, lessonIds);
       await tx.courseModule.delete({ where: { id: moduleId } });
-      await this.syncTotalLessons(tx, module.courseId);
+      await this.syncCourseCounters(tx, module.courseId);
     });
 
     await this.dripSchedule.resyncCourseSchedules(module.courseId);
@@ -238,6 +234,10 @@ export class LessonsService {
       data: updateData as Prisma.LessonUpdateInput,
     });
 
+    if (data.videoDuration !== undefined) {
+      await this.recomputeCourseCounters(lesson.module.courseId);
+    }
+
     if (data.position !== undefined && data.position !== lesson.position) {
       await this.dripSchedule.resyncCourseSchedules(lesson.module.courseId);
     }
@@ -254,7 +254,7 @@ export class LessonsService {
 
     await this.prisma.$transaction(async (tx) => {
       await this.purgeLessons(tx, [lessonId]);
-      await this.syncTotalLessons(tx, courseId);
+      await this.syncCourseCounters(tx, courseId);
     });
 
     await this.dripSchedule.resyncCourseSchedules(courseId);
@@ -331,6 +331,7 @@ export class LessonsService {
       ),
     ]);
 
+    await this.recomputeCourseCounters(courseId);
     await this.dripSchedule.resyncCourseSchedules(courseId);
 
     return this.prisma.courseModule.findMany({
@@ -363,13 +364,60 @@ export class LessonsService {
     await tx.lesson.deleteMany({ where: { id: { in: lessonIds } } });
   }
 
-  /** Recomputes course.totalLessons from the actual lesson rows. */
-  private async syncTotalLessons(tx: Prisma.TransactionClient, courseId: string) {
-    const totalLessons = await tx.lesson.count({ where: { module: { courseId } } });
-    await tx.course.update({
-      where: { id: courseId },
-      data: { totalLessons },
+  /**
+   * Recomputes course.totalLessons and course.totalDuration from the actual
+   * lesson rows. Accepts either the root Prisma client or a transaction client.
+   */
+  private async syncCourseCounters(
+    client: Prisma.TransactionClient | PrismaService,
+    courseId: string,
+  ) {
+    const aggregate = await client.lesson.aggregate({
+      where: { module: { courseId } },
+      _count: { _all: true },
+      _sum: { videoDuration: true },
     });
+
+    const totalLessons = aggregate._count._all;
+    const totalDuration = aggregate._sum.videoDuration ?? 0;
+
+    await client.course.update({
+      where: { id: courseId },
+      data: { totalLessons, totalDuration },
+    });
+
+    return { totalLessons, totalDuration };
+  }
+
+  /** Recomputes course counters outside of a transaction. */
+  async recomputeCourseCounters(courseId: string) {
+    return this.syncCourseCounters(this.prisma, courseId);
+  }
+
+  /**
+   * Admin-only recompute of course counters (issue #351 admin recompute flow).
+   * Recomputes totalLessons/totalDuration for a single course or all courses.
+   */
+  async adminRecomputeCourseCounters(courseId?: string) {
+    if (courseId) {
+      const course = await this.prisma.course.findUnique({
+        where: { id: courseId },
+        select: { id: true },
+      });
+      if (!course) {
+        throw new NotFoundException('Course not found');
+      }
+      const counters = await this.recomputeCourseCounters(courseId);
+      return { courses: 1, results: [{ courseId, ...counters }] };
+    }
+
+    const courses = await this.prisma.course.findMany({ select: { id: true } });
+    const results: { courseId: string; totalLessons: number; totalDuration: number }[] = [];
+    for (const course of courses) {
+      const counters = await this.recomputeCourseCounters(course.id);
+      results.push({ courseId: course.id, ...counters });
+    }
+    return { courses: results.length, results };
   }
 
   async findLesson(lessonId: string) {

@@ -298,6 +298,22 @@ export class RestoreService {
             }
           }
 
+          // Recompute counters from the restored lessons so the course does not
+          // keep stale totalLessons/totalDuration values.
+          const aggregate = await tx.lesson.aggregate({
+            where: { module: { courseId: course.id } },
+            _count: { _all: true },
+            _sum: { videoDuration: true },
+          });
+
+          await tx.course.update({
+            where: { id: course.id },
+            data: {
+              totalLessons: aggregate._count._all,
+              totalDuration: aggregate._sum.videoDuration ?? 0,
+            },
+          });
+
           return {
             modules: modulesRestored.length,
             lessons: lessonsRestored.length,
