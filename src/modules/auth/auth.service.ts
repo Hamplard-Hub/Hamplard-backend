@@ -4,6 +4,7 @@ import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { ReferralsService } from '../referrals/referrals.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { RefreshTokenService, TokenPair } from './refresh-token.service';
 import { Keypair, StrKey } from '@stellar/stellar-sdk';
 import { SessionsService, DeviceMetadata } from './sessions.service';
@@ -41,6 +42,7 @@ export class AuthService {
     private readonly refreshTokens: RefreshTokenService,
     private readonly twoFactor: TwoFactorService,
     private readonly cache: CacheService,
+    private readonly notifications: NotificationsService,
   ) { }
 
   // ------------------------------------------------------------------
@@ -254,8 +256,19 @@ export class AuthService {
     return tokens;
   }
 
-  async logout(userId: string, jti?: string) {
-    return this.sessions.logoutCurrentSession(userId, jti);
+  async logout(userId: string, jti?: string, deviceToken?: string) {
+    const result = await this.sessions.logoutCurrentSession(userId, jti);
+    if (!deviceToken) return result;
+
+    // The session is already revoked, so the client could not retry a failed
+    // request. Report the outcome instead of throwing.
+    try {
+      const { removed } = await this.notifications.unregisterDeviceToken(userId, deviceToken);
+      return { ...result, deviceUnregistered: removed };
+    } catch (error) {
+      this.logger.warn(`Device not unregistered on logout for ${userId}: ${(error as Error).message}`);
+      return { ...result, deviceUnregistered: false };
+    }
   }
 
   async logoutAll(userId: string) {

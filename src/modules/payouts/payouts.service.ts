@@ -7,11 +7,13 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { Prisma } from '@prisma/client';
+import { StrKey } from '@stellar/stellar-sdk';
 import { KycService } from '../kyc/kyc.service';
 import { instructorNetFromSnapshot } from '../enrollments/pricing-snapshot';
 import { PayoutQueryDto } from './dto/payout-query.dto';
 import { CreatePayoutDto, UpdatePayoutStatusDto } from './dto/create-payout.dto';
-import { PayoutStatus, UserRole, AuditAction, AuditTargetType } from '@prisma/client';
+import { UpdatePayoutScheduleDto } from './dto/update-payout-schedule.dto';
+import { PayoutFrequency, PayoutStatus, UserRole, AuditAction, AuditTargetType } from '@prisma/client';
 
 @Injectable()
 export class PayoutsService {
@@ -21,6 +23,89 @@ export class PayoutsService {
     private readonly prisma: PrismaService,
     private readonly kyc: KycService,
   ) {}
+
+  async getSchedule(instructorId: string) {
+    const schedule = await this.prisma.payoutSchedule.findUnique({
+      where: { instructorId },
+    });
+    if (!schedule) throw new NotFoundException('No payout schedule has been set up');
+    return schedule;
+  }
+
+  /**
+   * Creates the instructor's payout schedule or updates the fields provided.
+   * On creation, frequency and minimumThreshold fall back to the schema defaults
+   * and the payout address to the instructor's wallet.
+   */
+  async saveSchedule(instructorId: string, dto: UpdatePayoutScheduleDto) {
+    if (dto.stellarAddress && !StrKey.isValidEd25519PublicKey(dto.stellarAddress)) {
+      throw new BadRequestException('stellarAddress is not a valid Stellar public key');
+    }
+
+    // @IsOptional() lets null through; treat it as "not provided".
+    const changes = {
+      frequency: dto.frequency ?? undefined,
+      minimumThreshold: dto.minimumThreshold ?? undefined,
+      stellarAddress: dto.stellarAddress ?? undefined,
+      isActive: dto.isActive ?? undefined,
+    };
+
+    const existing = await this.prisma.payoutSchedule.findUnique({ where: { instructorId } });
+    if (existing) {
+      // Start a new cycle only when the timing changes, so editing the threshold
+      // or address never postpones the next payout.
+      const frequency = changes.frequency ?? existing.frequency;
+      const isReactivated = !existing.isActive && changes.isActive === true;
+      const restartsCycle = frequency !== existing.frequency || isReactivated;
+
+      return this.prisma.payoutSchedule.update({
+        where: { instructorId },
+        data: {
+          ...changes,
+          ...(restartsCycle ? { nextPayoutDate: this.nextPayoutDate(frequency) } : {}),
+        },
+      });
+    }
+
+    const stellarAddress = changes.stellarAddress ?? (await this.getWalletAddress(instructorId));
+    const frequency = changes.frequency ?? PayoutFrequency.MONTHLY;
+    return this.prisma.payoutSchedule.create({
+      data: {
+        ...changes,
+        instructorId,
+        frequency,
+        stellarAddress,
+        nextPayoutDate: this.nextPayoutDate(frequency),
+      },
+    });
+  }
+
+  private async getWalletAddress(instructorId: string): Promise<string> {
+    const instructor = await this.prisma.user.findUnique({
+      where: { id: instructorId },
+      select: { stellarAddress: true },
+    });
+    if (!instructor?.stellarAddress) {
+      throw new BadRequestException(
+        'stellarAddress is required because your account has no linked wallet',
+      );
+    }
+    return instructor.stellarAddress;
+  }
+
+  /** One full period from now, in UTC. Monthly dates clamp to the month end. */
+  private nextPayoutDate(frequency: PayoutFrequency): Date {
+    const next = new Date();
+    if (frequency === PayoutFrequency.MONTHLY) {
+      const day = next.getUTCDate();
+      next.setUTCMonth(next.getUTCMonth() + 1);
+      // Jan 31 + 1 month overflows into March; day 0 is the last day of February.
+      if (next.getUTCDate() !== day) next.setUTCDate(0);
+    } else {
+      next.setUTCDate(next.getUTCDate() + (frequency === PayoutFrequency.WEEKLY ? 7 : 14));
+    }
+    return next;
+  }
 
   async getInstructorBalance(requestingUser: any, instructorId: string) {
     if (

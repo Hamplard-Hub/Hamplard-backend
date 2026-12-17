@@ -14,6 +14,7 @@ import { GoogleAuthGuard } from './google-auth.guard';
 import { OtpController } from './otp.controller';
 import { OtpService } from './otp.service';
 import { ReferralsModule } from '../referrals/referrals.module';
+import { NotificationsModule } from '../notifications/notifications.module';
 import { RefreshTokenService } from './refresh-token.service';
 import { SessionsController } from './sessions.controller';
 import { SessionsService } from './sessions.service';
@@ -50,6 +51,7 @@ import { RedisRateLimitModule } from '../../common/redis-rate-limit/redis-rate-l
       }),
     }),
     ReferralsModule,
+    NotificationsModule,
     FeatureFlagsModule,
   ],
   controllers: [

@@ -22,6 +22,10 @@ describe('AuthService', () => {
   };
   const sessions = {
     createSession: jest.fn(),
+    logoutCurrentSession: jest.fn(),
+  };
+  const notifications = {
+    unregisterDeviceToken: jest.fn(),
   };
   const refreshTokens = {
     issueTokenPair: jest.fn().mockResolvedValue({
@@ -62,6 +66,7 @@ describe('AuthService', () => {
       refreshTokens as any,
       twoFactor as any,
       cache as any,
+      notifications as any,
     );
 
   beforeEach(() => {
@@ -73,6 +78,41 @@ describe('AuthService', () => {
       exp: Math.floor(Date.now() / 1000) + 3600,
     });
     twoFactor.verifyLoginCode.mockResolvedValue(true);
+  });
+
+  describe('logout', () => {
+    beforeEach(() => {
+      sessions.logoutCurrentSession.mockResolvedValue({ revoked: true, revokedCount: 1 });
+    });
+
+    it('leaves devices registered when no device token is sent', async () => {
+      await expect(buildService().logout('user-1', 'jti-1')).resolves.toEqual({
+        revoked: true,
+        revokedCount: 1,
+      });
+      expect(notifications.unregisterDeviceToken).not.toHaveBeenCalled();
+    });
+
+    it('unregisters the device when its token is sent', async () => {
+      notifications.unregisterDeviceToken.mockResolvedValue({ removed: true });
+
+      await expect(buildService().logout('user-1', 'jti-1', 'device-token-1')).resolves.toEqual({
+        revoked: true,
+        revokedCount: 1,
+        deviceUnregistered: true,
+      });
+      expect(notifications.unregisterDeviceToken).toHaveBeenCalledWith('user-1', 'device-token-1');
+    });
+
+    it('still logs out when the device cannot be unregistered', async () => {
+      notifications.unregisterDeviceToken.mockRejectedValue(new Error('database down'));
+
+      await expect(buildService().logout('user-1', 'jti-1', 'device-token-1')).resolves.toEqual({
+        revoked: true,
+        revokedCount: 1,
+        deviceUnregistered: false,
+      });
+    });
   });
 
   it('succeeds and issues tokens when signature and nonce are valid', async () => {

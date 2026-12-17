@@ -1,5 +1,5 @@
 import {
-  Controller, Get, Post, Body, Param, UseGuards, HttpCode, HttpStatus, Query,
+  Controller, Delete, Get, Post, Body, Param, UseGuards, HttpCode, HttpStatus, Query,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { UserRole } from '@prisma/client';
@@ -64,6 +64,20 @@ export class EnrollmentsController {
     @Param('courseId') courseId: string,
   ) {
     return this.enrollmentsService.findOne(studentId, courseId);
+  }
+
+  @Delete(':courseId')
+  @ApiOperation({
+    summary: 'Leave a free course',
+    description:
+      'Deletes the enrollment and its lesson progress. Returns 409 for a paid enrollment ' +
+      '(request a refund with POST /refunds) and for a completed course.',
+  })
+  unenroll(
+    @CurrentUser('id') studentId: string,
+    @Param('courseId') courseId: string,
+  ) {
+    return this.enrollmentsService.unenroll(studentId, courseId);
   }
 
   @Get(':courseId/check')

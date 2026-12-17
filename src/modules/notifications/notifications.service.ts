@@ -259,6 +259,19 @@ export class NotificationsService {
     return { registered: true, token: normalized, userId };
   }
 
+  /**
+   * Removes a device token owned by the user. Another user's token is reported
+   * the same way as an unknown one, so callers cannot probe for tokens.
+   */
+  async unregisterDeviceToken(userId: string, token: string) {
+    this.assertValidToken(token);
+
+    const { count } = await this.prisma.notificationDeviceToken.deleteMany({
+      where: { userId, token: token.trim() },
+    });
+    return { removed: count > 0 };
+  }
+
   async listActiveTokens(userId: string) {
     const tokens = await this.prisma.notificationDeviceToken.findMany({
       where: { userId, isActive: true },

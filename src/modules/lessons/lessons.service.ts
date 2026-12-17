@@ -9,6 +9,7 @@ import { AnalyticsService } from '../analytics/analytics.service';
 import { SERVER_ANALYTICS_EVENTS } from '../analytics/dto/track-analytics-event.dto';
 import { CdnService } from '../uploads/cdn.service';
 import { CertificatesService } from '../certificates/certificates.service';
+import { PathCertificatesService } from '../certificates/path-certificates.service';
 import { QueueService } from '../../common/queue/queue.service';
 
 @Injectable()
@@ -22,6 +23,7 @@ export class LessonsService {
     private readonly cdn: CdnService,
     @Optional() private readonly certificatesService?: CertificatesService,
     @Optional() private readonly queueService?: QueueService,
+    @Optional() private readonly pathCertificates?: PathCertificatesService,
   ) {}
 
   private async verifyCourseOwnership(
@@ -704,18 +706,22 @@ export class LessonsService {
       try {
         if (this.queueService) {
           await this.queueService.enqueueCertificateIssuance(enrollment.studentId, enrollment.courseId);
-        } else if (this.certificatesService) {
-          await this.certificatesService.issueAutomatic(enrollment.studentId, enrollment.courseId);
+        } else {
+          await this.issueCertificatesDirectly(enrollment.studentId, enrollment.courseId);
         }
       } catch (err: any) {
         this.logger.warn(`Could not enqueue certificate issuance, falling back to direct: ${err.message}`);
-        if (this.certificatesService) {
-          await this.certificatesService.issueAutomatic(enrollment.studentId, enrollment.courseId);
-        }
+        await this.issueCertificatesDirectly(enrollment.studentId, enrollment.courseId);
       }
     }
 
     this.logger.debug(`Enrollment ${enrollmentId} progress: ${progressPercent}%`);
     return progressPercent;
+  }
+
+  /** Issues course and path certificates in-process when the queue is unavailable. */
+  private async issueCertificatesDirectly(studentId: string, courseId: string) {
+    await this.certificatesService?.issueAutomatic(studentId, courseId);
+    await this.pathCertificates?.issueForCompletedCourse(studentId, courseId);
   }
 }

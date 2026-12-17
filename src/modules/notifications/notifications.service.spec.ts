@@ -36,6 +36,7 @@ describe('NotificationsService', () => {
     },
     notificationDeviceToken: {
       findMany: jest.fn(),
+      deleteMany: jest.fn(),
     },
     user: {
       findUnique: jest.fn(),
@@ -260,6 +261,34 @@ describe('NotificationsService', () => {
       expect(mockPrisma.notification.findMany).toHaveBeenCalledWith(
         expect.objectContaining({ where: { userId: 'user-1', read: false } }),
       );
+    });
+  });
+
+  describe('unregisterDeviceToken', () => {
+    it('only deletes a token owned by the caller', async () => {
+      mockPrisma.notificationDeviceToken.deleteMany.mockResolvedValue({ count: 1 });
+
+      await expect(service.unregisterDeviceToken('user-1', ' device-token-1 ')).resolves.toEqual({
+        removed: true,
+      });
+      expect(mockPrisma.notificationDeviceToken.deleteMany).toHaveBeenCalledWith({
+        where: { userId: 'user-1', token: 'device-token-1' },
+      });
+    });
+
+    it('succeeds when there is nothing to remove', async () => {
+      mockPrisma.notificationDeviceToken.deleteMany.mockResolvedValue({ count: 0 });
+
+      await expect(service.unregisterDeviceToken('user-1', 'device-token-1')).resolves.toEqual({
+        removed: false,
+      });
+    });
+
+    it('rejects a malformed token', async () => {
+      await expect(service.unregisterDeviceToken('user-1', 'bad')).rejects.toThrow(
+        'Device token must be',
+      );
+      expect(mockPrisma.notificationDeviceToken.deleteMany).not.toHaveBeenCalled();
     });
   });
 

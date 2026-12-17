@@ -3,7 +3,9 @@ import { PayoutsService } from './payouts.service';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { KycService } from '../kyc/kyc.service';
 import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
-import { PayoutStatus, UserRole } from '@prisma/client';
+import { PayoutFrequency, PayoutStatus, UserRole } from '@prisma/client';
+import { Keypair } from '@stellar/stellar-sdk';
+import { UpdatePayoutScheduleDto } from './dto/update-payout-schedule.dto';
 
 describe('PayoutsService', () => {
   let service: PayoutsService;
@@ -11,6 +13,7 @@ describe('PayoutsService', () => {
 
   const mockPrisma = {
     user: { findUnique: jest.fn() },
+    payoutSchedule: { findUnique: jest.fn(), create: jest.fn(), update: jest.fn() },
     enrollment: { findMany: jest.fn() },
     payout: {
       findMany: jest.fn(),
@@ -44,6 +47,84 @@ describe('PayoutsService', () => {
     );
     mockPrisma.enrollment.findMany.mockResolvedValue([]);
     mockPrisma.payout.aggregate.mockResolvedValue({ _sum: { amount: null } });
+  });
+
+  describe('payout schedule', () => {
+    const wallet = Keypair.random().publicKey();
+    const existing = {
+      instructorId: 'instructor-1',
+      frequency: PayoutFrequency.MONTHLY,
+      isActive: true,
+    };
+
+    beforeEach(() => {
+      jest.useFakeTimers().setSystemTime(new Date('2026-01-31T12:00:00.000Z'));
+      mockPrisma.payoutSchedule.findUnique.mockResolvedValue(null);
+      mockPrisma.user.findUnique.mockResolvedValue({ stellarAddress: wallet });
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it('returns 404 when no schedule exists', async () => {
+      await expect(service.getSchedule('instructor-1')).rejects.toThrow(NotFoundException);
+    });
+
+    it.each<[PayoutFrequency, string]>([
+      [PayoutFrequency.WEEKLY, '2026-02-07T12:00:00.000Z'],
+      [PayoutFrequency.BIWEEKLY, '2026-02-14T12:00:00.000Z'],
+      [PayoutFrequency.MONTHLY, '2026-02-28T12:00:00.000Z'],
+    ])('creates a %s schedule paid to the instructor wallet', async (frequency, nextPayoutDate) => {
+      await service.saveSchedule('instructor-1', { frequency, minimumThreshold: 25 });
+
+      expect(mockPrisma.payoutSchedule.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          instructorId: 'instructor-1',
+          frequency,
+          minimumThreshold: 25,
+          stellarAddress: wallet,
+          nextPayoutDate: new Date(nextPayoutDate),
+        }),
+      });
+    });
+
+    it('requires an address when the instructor has no wallet', async () => {
+      mockPrisma.user.findUnique.mockResolvedValue({ stellarAddress: null });
+
+      await expect(service.saveSchedule('instructor-1', {})).rejects.toThrow(BadRequestException);
+      expect(mockPrisma.payoutSchedule.create).not.toHaveBeenCalled();
+    });
+
+    it('rejects an invalid payout address', async () => {
+      await expect(
+        service.saveSchedule('instructor-1', { stellarAddress: 'GNOTREAL' }),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('keeps the next payout date when only the threshold changes', async () => {
+      mockPrisma.payoutSchedule.findUnique.mockResolvedValue(existing);
+
+      await service.saveSchedule('instructor-1', { minimumThreshold: 50 });
+
+      const { data } = mockPrisma.payoutSchedule.update.mock.calls[0][0];
+      expect(data.minimumThreshold).toBe(50);
+      expect(data).not.toHaveProperty('nextPayoutDate');
+    });
+
+    it.each<[string, object, UpdatePayoutScheduleDto, string]>([
+      ['the frequency changes', existing, { frequency: PayoutFrequency.WEEKLY }, '2026-02-07T12:00:00.000Z'],
+      ['it is re-enabled', { ...existing, isActive: false }, { isActive: true }, '2026-02-28T12:00:00.000Z'],
+    ])('restarts the cycle when %s', async (_case, schedule, dto, nextPayoutDate) => {
+      mockPrisma.payoutSchedule.findUnique.mockResolvedValue(schedule);
+
+      await service.saveSchedule('instructor-1', dto);
+
+      expect(mockPrisma.payoutSchedule.update).toHaveBeenCalledWith({
+        where: { instructorId: 'instructor-1' },
+        data: expect.objectContaining({ nextPayoutDate: new Date(nextPayoutDate) }),
+      });
+    });
   });
 
   it('should prevent non-owners and non-admins from viewing payout history', async () => {

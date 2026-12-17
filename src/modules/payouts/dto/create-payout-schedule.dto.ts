@@ -24,6 +24,7 @@ export class CreatePayoutScheduleDto {
   minimumThreshold: number;
 
   @ApiProperty({
+    required: false,
     example: 'GXXXXXXX...',
     description: 'Stellar address to receive the payout. Defaults to your registered address.',
   })

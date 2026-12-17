@@ -14,6 +14,7 @@ import { CONTRACT_EVENT_PAGE_LIMIT, StellarService } from '../../common/stellar/
 import { NotificationsService } from '../notifications/notifications.service';
 import { CoursesService } from '../courses/courses.service';
 import { CronMonitorService } from '../cron-monitor/cron-monitor.service';
+import { PathCertificatesService } from '../certificates/path-certificates.service';
 import { NotificationType } from '@prisma/client';
 import { Address, scValToNative, xdr } from '@stellar/stellar-sdk';
 
@@ -95,6 +96,7 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
     private readonly config: ConfigService,
     private readonly schedulerRegistry: SchedulerRegistry,
     @Optional() private readonly cronMonitor?: CronMonitorService,
+    @Optional() private readonly pathCertificates?: PathCertificatesService,
   ) {}
 
   async onModuleInit() {
@@ -600,6 +602,8 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
       where: { studentId: student.id, courseId: String(courseId) },
       data: { status: 'COMPLETED', completedAt: new Date(), progressPercent: 100 },
     });
+
+    await this.pathCertificates?.issueForCompletedCourse(student.id, String(courseId));
 
     await this.notifications.notifyUser(
       student.id,

@@ -5,6 +5,7 @@ import { CertificatesService } from './certificates.service';
 import { CertificateTemplatesController } from './certificate-templates.controller';
 import { CertificateTemplatesService } from './certificate-templates.service';
 import { CertificatePdfService } from './certificate-pdf.service';
+import { PathCertificatesService } from './path-certificates.service';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { ExamsModule } from '../exams/exams.module';
 import { CertificateShareController } from './certificate-share.controller';
@@ -32,6 +33,7 @@ import { CertificateIssuanceProcessor } from './certificate-issuance.processor';
     CertificateTemplatesService,
     CertificatePdfService,
     CertificateShareService,
+    PathCertificatesService,
     CertificateIssuanceProcessor,
   ],
   exports: [
@@ -39,6 +41,7 @@ import { CertificateIssuanceProcessor } from './certificate-issuance.processor';
     CertificateTemplatesService,
     CertificatePdfService,
     CertificateShareService,
+    PathCertificatesService,
   ],
 })
 export class CertificatesModule {}

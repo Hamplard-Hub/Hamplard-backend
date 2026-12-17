@@ -1,10 +1,11 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { INestApplication, ExecutionContext } from '@nestjs/common';
+import { INestApplication, ExecutionContext, ValidationPipe } from '@nestjs/common';
 import * as request from 'supertest';
 import { Reflector } from '@nestjs/core';
 import { UserRole, PayoutStatus } from '@prisma/client';
 import { PayoutsController } from './payouts.controller';
 import { PayoutsService } from './payouts.service';
+import { UpdatePayoutScheduleDto } from './dto/update-payout-schedule.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard, ROLES_KEY } from '../../common/guards/roles.guard';
 
@@ -18,6 +19,8 @@ describe('PayoutsController (Role Authorization)', () => {
     getInstructorBalance: jest.fn(),
     createPayout: jest.fn(),
     updatePayoutStatus: jest.fn(),
+    getSchedule: jest.fn(),
+    saveSchedule: jest.fn(),
   };
 
   const mockJwtGuard = {
@@ -62,6 +65,50 @@ describe('PayoutsController (Role Authorization)', () => {
     expect(
       reflector.get<UserRole[]>(ROLES_KEY, PayoutsController.prototype.updatePayoutStatus),
     ).toEqual([UserRole.ADMIN]);
+  });
+
+  describe('payout schedule', () => {
+    it.each([UserRole.STUDENT, UserRole.ADMIN])('rejects %s callers on /payouts/schedule', async (role) => {
+      currentUserRole = role;
+
+      await request(app.getHttpServer()).get('/payouts/schedule').expect(403);
+      await request(app.getHttpServer()).put('/payouts/schedule').send({}).expect(403);
+      expect(mockPayoutsService.saveSchedule).not.toHaveBeenCalled();
+    });
+
+    it('lets an instructor read and save only their own schedule', async () => {
+      currentUserRole = UserRole.INSTRUCTOR;
+      const dto = { frequency: 'WEEKLY', minimumThreshold: 25 };
+
+      await request(app.getHttpServer()).get('/payouts/schedule').expect(200);
+      await request(app.getHttpServer()).put('/payouts/schedule').send(dto).expect(200);
+
+      expect(mockPayoutsService.getSchedule).toHaveBeenCalledWith('user-1');
+      expect(mockPayoutsService.saveSchedule).toHaveBeenCalledWith('user-1', dto);
+    });
+
+    it('lets only admins read another instructor’s schedule', async () => {
+      const url = '/payouts/instructor/instructor-9/schedule';
+
+      currentUserRole = UserRole.INSTRUCTOR;
+      await request(app.getHttpServer()).get(url).expect(403);
+
+      currentUserRole = UserRole.ADMIN;
+      await request(app.getHttpServer()).get(url).expect(200);
+      expect(mockPayoutsService.getSchedule).toHaveBeenCalledWith('instructor-9');
+    });
+
+    it.each<[string, object]>([
+      ['frequency', { frequency: 'DAILY' }],
+      ['minimumThreshold', { minimumThreshold: 0 }],
+      ['isActive', { isActive: 'sometimes' }],
+    ])('rejects an invalid %s', async (_field, body) => {
+      const pipe = new ValidationPipe({ transform: true });
+
+      await expect(
+        pipe.transform(body, { type: 'body', metatype: UpdatePayoutScheduleDto }),
+      ).rejects.toThrow();
+    });
   });
 
   it('rejects student callers with 403 Forbidden on POST /payouts', async () => {

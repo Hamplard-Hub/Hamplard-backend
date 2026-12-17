@@ -41,6 +41,7 @@ describe('EnrollmentsService.create with checkout quotes (Issue #333)', () => {
     payment: { create: jest.fn().mockResolvedValue({ id: 'payment-1' }) },
     enrollment: { create: jest.fn() },
     course: { update: jest.fn().mockResolvedValue({}) },
+    wishlistItem: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
   };
 
   const mockPrisma = {

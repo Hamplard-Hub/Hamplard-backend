@@ -3,6 +3,7 @@ import {
   Get,
   Post,
   Patch,
+  Put,
   Body,
   Param,
   Query,
@@ -11,6 +12,7 @@ import {
 import { PayoutsService } from './payouts.service';
 import { PayoutQueryDto } from './dto/payout-query.dto';
 import { CreatePayoutDto, UpdatePayoutStatusDto } from './dto/create-payout.dto';
+import { UpdatePayoutScheduleDto } from './dto/update-payout-schedule.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../../common/guards/roles.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -19,6 +21,30 @@ import { UserRole } from '@prisma/client';
 @Controller('payouts')
 export class PayoutsController {
   constructor(private readonly payoutsService: PayoutsService) {}
+
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.INSTRUCTOR)
+  @Get('schedule')
+  async getMySchedule(@CurrentUser('id') instructorId: string) {
+    return this.payoutsService.getSchedule(instructorId);
+  }
+
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.INSTRUCTOR)
+  @Put('schedule')
+  async saveMySchedule(
+    @CurrentUser('id') instructorId: string,
+    @Body() dto: UpdatePayoutScheduleDto,
+  ) {
+    return this.payoutsService.saveSchedule(instructorId, dto);
+  }
+
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN)
+  @Get('instructor/:instructorId/schedule')
+  async getInstructorSchedule(@Param('instructorId') instructorId: string) {
+    return this.payoutsService.getSchedule(instructorId);
+  }
 
   @UseGuards(JwtAuthGuard)
   @Get('instructor/:instructorId')

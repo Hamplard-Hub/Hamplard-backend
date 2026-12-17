@@ -10,13 +10,17 @@ import {
   Query,
   HttpCode,
   HttpStatus,
+  Res,
   UseGuards,
 } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiBearerAuth, ApiParam } from '@nestjs/swagger';
+import { ApiTags, ApiOperation, ApiBearerAuth, ApiParam, ApiProduces } from '@nestjs/swagger';
+import { Response } from 'express';
 import { UserRole, LearningPathStatus } from '@prisma/client';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { Roles, RolesGuard } from '../../common/guards/roles.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { PaginationQueryDto } from '../../common/dto/pagination.dto';
+import { PathCertificatesService } from '../certificates/path-certificates.service';
 import { LearningPathsService } from './learning-paths.service';
 import { CreatePathDto } from './dto/create-path.dto';
 import { UpdatePathDto } from './dto/update-path.dto';
@@ -28,7 +32,10 @@ import { QueryPathsDto } from './dto/query-paths.dto';
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('learning-paths')
 export class LearningPathsController {
-  constructor(private readonly pathsService: LearningPathsService) {}
+  constructor(
+    private readonly pathsService: LearningPathsService,
+    private readonly pathCertificates: PathCertificatesService,
+  ) {}
 
   // ----------------------------------------------------------
   // CREATE — admin only
@@ -76,6 +83,20 @@ export class LearningPathsController {
       },
       role === UserRole.ADMIN,
     );
+  }
+
+  // ----------------------------------------------------------
+  // MY PATHS — declared before ':id' so "my" is not read as a path id
+  // ----------------------------------------------------------
+
+  @Get('my')
+  @Roles(UserRole.ADMIN, UserRole.INSTRUCTOR, UserRole.STUDENT)
+  @ApiOperation({ summary: 'List the learning paths the current user has started, with progress' })
+  findMine(
+    @CurrentUser('id') studentId: string,
+    @Query() query: PaginationQueryDto,
+  ) {
+    return this.pathsService.findMine(studentId, query.page, query.limit);
   }
 
   // ----------------------------------------------------------
@@ -160,6 +181,48 @@ export class LearningPathsController {
   @ApiParam({ name: 'id', description: 'Learning path UUID' })
   unpublish(@Param('id') id: string) {
     return this.pathsService.unpublish(id);
+  }
+
+  // ----------------------------------------------------------
+  // STUDENT ENROLLMENT AND CERTIFICATE
+  // ----------------------------------------------------------
+
+  @Post(':id/enroll')
+  @Roles(UserRole.ADMIN, UserRole.INSTRUCTOR, UserRole.STUDENT)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Start a learning path',
+    description:
+      'Adds a PUBLISHED path to the current user’s dashboard. Safe to repeat. Does not ' +
+      'enroll the user in the courses, which are still purchased individually.',
+  })
+  @ApiParam({ name: 'id', description: 'Learning path UUID' })
+  enroll(
+    @CurrentUser('id') studentId: string,
+    @Param('id') id: string,
+  ) {
+    return this.pathsService.enroll(id, studentId);
+  }
+
+  @Get(':id/certificate/download')
+  @Roles(UserRole.ADMIN, UserRole.INSTRUCTOR, UserRole.STUDENT)
+  @ApiProduces('application/pdf')
+  @ApiOperation({ summary: 'Download the current user’s certificate for a completed path' })
+  @ApiParam({ name: 'id', description: 'Learning path UUID' })
+  async downloadCertificate(
+    @CurrentUser('id') studentId: string,
+    @Param('id') id: string,
+    @Res() res: Response,
+  ) {
+    const { buffer, filename } = await this.pathCertificates.getPdf(studentId, id);
+
+    res.set({
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': `attachment; filename="${filename}"`,
+      'Content-Length': String(buffer.length),
+      'Cache-Control': 'private, no-store',
+    });
+    res.end(buffer);
   }
 
   // ----------------------------------------------------------
