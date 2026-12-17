@@ -1,7 +1,14 @@
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  randomBytes,
+  scryptSync,
+} from 'node:crypto';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { pipeline } from 'node:stream/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
@@ -19,6 +26,20 @@ import { getBooleanConfig } from '../../common/config/env.util';
 
 export type BackupRunState = 'SUCCESS' | 'FAILED' | 'SKIPPED';
 
+export type BackupEncryptionMode = 'SSE-KMS' | 'SSE-KMS+CLIENT-SIDE';
+
+export interface BackupEncryptionMetadata {
+  mode: BackupEncryptionMode;
+  serverSideEncryption: 'aws:kms';
+  kmsKeyId?: string;
+  clientSideAlgorithm?: 'aes-256-gcm';
+  clientSideIv?: string;
+  clientSideAuthTag?: string;
+  clientSideKeyId?: string;
+  clientSideKeyVersion?: string;
+  clientSideSalt?: string;
+}
+
 export interface BackupRunStatus {
   state: BackupRunState;
   startedAt: string;
@@ -27,6 +48,7 @@ export interface BackupRunStatus {
   dumpDurationMs?: number;
   sizeBytes?: number;
   objectKey?: string;
+  encryptionMode?: BackupEncryptionMode;
   message?: string;
 }
 
@@ -81,6 +103,7 @@ export class DbBackupService {
     let dumpDurationMs: number | undefined;
     let sizeBytes: number | undefined;
     let objectKey: string | undefined;
+    let encryptionMode: BackupEncryptionMode | undefined;
 
     this.logger.log(`Database backup started at ${startedAt.toISOString()}`);
 
@@ -103,24 +126,118 @@ export class DbBackupService {
       if (!dumpStats.isFile() || dumpStats.size === 0) {
         throw new Error('pg_dump created an empty backup archive');
       }
-      sizeBytes = dumpStats.size;
 
       await this.validateDump(dumpPath);
-      const checksum = await this.calculateChecksum(dumpPath);
+
+      const kmsKeyId = this.getKmsKeyId();
+      const clientSideEncryptionEnabled = this.isClientSideEncryptionEnabled();
+
+      let uploadPath = dumpPath;
+      let uploadKey = objectKey;
+      let encryptionMetadata: BackupEncryptionMetadata = {
+        mode: 'SSE-KMS',
+        serverSideEncryption: 'aws:kms',
+        ...(kmsKeyId ? { kmsKeyId } : {}),
+      };
+
+      if (clientSideEncryptionEnabled) {
+        const encryptedPath = `${dumpPath}.enc`;
+        const clientSideMetadata = await this.encryptDumpFile(
+          dumpPath,
+          encryptedPath,
+        );
+        uploadPath = encryptedPath;
+        uploadKey = `${objectKey}.enc`;
+        encryptionMetadata = {
+          ...encryptionMetadata,
+          mode: 'SSE-KMS+CLIENT-SIDE',
+          ...clientSideMetadata,
+        };
+      }
+
+      objectKey = uploadKey;
+      encryptionMode = encryptionMetadata.mode;
+
+      const uploadStats = await stat(uploadPath);
+      if (!uploadStats.isFile() || uploadStats.size === 0) {
+        throw new Error('Backup archive to upload is empty');
+      }
+      sizeBytes = uploadStats.size;
+
+      const checksum = await this.calculateChecksum(uploadPath);
+
+      const metadata: Record<string, string> = {
+        'dump-duration-ms': String(dumpDurationMs),
+        'encryption-mode': encryptionMetadata.mode,
+        'server-side-encryption': encryptionMetadata.serverSideEncryption,
+        ...(encryptionMetadata.kmsKeyId
+          ? { 'kms-key-id': encryptionMetadata.kmsKeyId }
+          : {}),
+        ...(encryptionMetadata.clientSideAlgorithm
+          ? { 'client-side-algorithm': encryptionMetadata.clientSideAlgorithm }
+          : {}),
+        ...(encryptionMetadata.clientSideIv
+          ? { 'client-side-iv': encryptionMetadata.clientSideIv }
+          : {}),
+        ...(encryptionMetadata.clientSideAuthTag
+          ? { 'client-side-auth-tag': encryptionMetadata.clientSideAuthTag }
+          : {}),
+        ...(encryptionMetadata.clientSideKeyId
+          ? { 'client-side-key-id': encryptionMetadata.clientSideKeyId }
+          : {}),
+        ...(encryptionMetadata.clientSideKeyVersion
+          ? { 'client-side-key-version': encryptionMetadata.clientSideKeyVersion }
+          : {}),
+        ...(encryptionMetadata.clientSideSalt
+          ? { 'client-side-salt': encryptionMetadata.clientSideSalt }
+          : {}),
+      };
 
       await this.s3Client.send(
         new PutObjectCommand({
           Bucket: bucket,
-          Key: objectKey,
-          Body: createReadStream(dumpPath),
+          Key: uploadKey,
+          Body: createReadStream(uploadPath),
           ContentLength: sizeBytes,
           ContentType: 'application/octet-stream',
           ChecksumSHA256: checksum,
-          Metadata: {
-            'dump-duration-ms': String(dumpDurationMs),
-          },
+          ServerSideEncryption: 'aws:kms',
+          ...(kmsKeyId ? { SSEKMSKeyId: kmsKeyId } : {}),
+          Metadata: metadata,
         }),
       );
+
+      if (clientSideEncryptionEnabled) {
+        const sidecarKey = `${uploadKey}.meta.json`;
+        const sidecarBody = Buffer.from(
+          JSON.stringify(
+            {
+              objectKey: uploadKey,
+              createdAt: startedAt.toISOString(),
+              encryption: encryptionMetadata,
+              checksumSha256: checksum,
+              sizeBytes,
+            },
+            null,
+            2,
+          ),
+          'utf8',
+        );
+        await this.s3Client.send(
+          new PutObjectCommand({
+            Bucket: bucket,
+            Key: sidecarKey,
+            Body: sidecarBody,
+            ContentLength: sidecarBody.length,
+            ContentType: 'application/json',
+            ChecksumSHA256: createHash('sha256')
+              .update(sidecarBody)
+              .digest('base64'),
+            ServerSideEncryption: 'aws:kms',
+            ...(kmsKeyId ? { SSEKMSKeyId: kmsKeyId } : {}),
+          }),
+        );
+      }
 
       await this.rotateExpiredBackups(bucket, prefix);
 
@@ -128,6 +245,7 @@ export class DbBackupService {
         dumpDurationMs,
         sizeBytes,
         objectKey,
+        encryptionMode,
       });
       this.lastRunStatus = status;
       this.logger.log(`Database backup succeeded ${JSON.stringify(status)}`);
@@ -138,6 +256,7 @@ export class DbBackupService {
         dumpDurationMs,
         sizeBytes,
         objectKey,
+        encryptionMode,
         message,
       });
       this.lastRunStatus = status;
@@ -221,6 +340,120 @@ export class DbBackupService {
     }
 
     return hash.digest('base64');
+  }
+
+  /**
+   * Encrypts the dump file with AES-256-GCM using a key derived from
+   * BACKUP_CLIENT_SIDE_KEY. The output file layout is:
+   *   [16-byte salt][12-byte IV][ciphertext][16-byte auth tag]
+   * The salt, IV and auth tag are also returned so they can be stored in S3
+   * object metadata and a sidecar `.meta.json` file.
+   *
+   * Restore procedure:
+   *   1. Download the `.enc` object (and its `.enc.meta.json` sidecar).
+   *   2. Derive the key: scryptSync(BACKUP_CLIENT_SIDE_KEY, salt, 32).
+   *   3. Decrypt with createDecipheriv('aes-256-gcm', key, iv) and
+   *      decipher.setAuthTag(authTag).
+   *   4. Run `pg_restore --clean --if-exists --no-owner -d "$DATABASE_URL" <file>`.
+   */
+  private async encryptDumpFile(
+    sourcePath: string,
+    destinationPath: string,
+  ): Promise<BackupEncryptionMetadata> {
+    const passphrase = this.getRequiredConfig('BACKUP_CLIENT_SIDE_KEY');
+    const salt = randomBytes(16);
+    const iv = randomBytes(12);
+    const key = scryptSync(passphrase, salt, 32);
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+
+    const output = createWriteStream(destinationPath);
+    output.write(salt);
+    output.write(iv);
+
+    await pipeline(createReadStream(sourcePath), cipher, output);
+    const authTag = cipher.getAuthTag();
+    await writeFile(destinationPath, authTag, { flag: 'a' });
+
+    return {
+      mode: 'SSE-KMS+CLIENT-SIDE',
+      serverSideEncryption: 'aws:kms',
+      clientSideAlgorithm: 'aes-256-gcm',
+      clientSideIv: iv.toString('base64'),
+      clientSideAuthTag: authTag.toString('base64'),
+      clientSideSalt: salt.toString('base64'),
+      clientSideKeyId: this.config.get<string>('BACKUP_CLIENT_SIDE_KEY_ID')?.trim() || undefined,
+      clientSideKeyVersion:
+        this.config.get<string>('BACKUP_CLIENT_SIDE_KEY_VERSION')?.trim() ||
+        undefined,
+    };
+  }
+
+  /**
+   * Decrypts a client-side encrypted backup archive. Exposed for restore
+   * tooling/tests; the restore procedure is documented on encryptDumpFile.
+   */
+  async decryptBackupFile(
+    encryptedPath: string,
+    destinationPath: string,
+    metadata: BackupEncryptionMetadata,
+  ): Promise<void> {
+    if (metadata.clientSideAlgorithm !== 'aes-256-gcm') {
+      throw new Error('Unsupported client-side encryption algorithm');
+    }
+    if (
+      !metadata.clientSideIv ||
+      !metadata.clientSideAuthTag ||
+      !metadata.clientSideSalt
+    ) {
+      throw new Error('Missing client-side encryption metadata');
+    }
+
+    const passphrase = this.getRequiredConfig('BACKUP_CLIENT_SIDE_KEY');
+    const salt = Buffer.from(metadata.clientSideSalt, 'base64');
+    const iv = Buffer.from(metadata.clientSideIv, 'base64');
+    const authTag = Buffer.from(metadata.clientSideAuthTag, 'base64');
+    const key = scryptSync(passphrase, salt, 32);
+    const decipher = createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(authTag);
+
+    const encrypted = await import('node:fs/promises').then((fs) =>
+      fs.readFile(encryptedPath),
+    );
+    const headerLength = 16 + 12;
+    const ciphertext = encrypted.subarray(headerLength, encrypted.length - 16);
+
+    await pipeline(
+      [ciphertext],
+      decipher,
+      createWriteStream(destinationPath),
+    );
+  }
+
+  private getKmsKeyId(): string | undefined {
+    const kmsKeyId = this.config.get<string>('BACKUP_S3_KMS_KEY_ID')?.trim();
+    if (kmsKeyId) {
+      return kmsKeyId;
+    }
+
+    const allowBucketDefault = getBooleanConfig(
+      this.config,
+      'BACKUP_S3_ALLOW_BUCKET_DEFAULT_ENCRYPTION',
+      false,
+    );
+    if (allowBucketDefault) {
+      this.logger.warn(
+        'BACKUP_S3_KMS_KEY_ID is not set; relying on the S3 bucket default KMS key for backup encryption',
+      );
+      return undefined;
+    }
+
+    throw new Error(
+      'BACKUP_S3_KMS_KEY_ID is required when database backups are enabled (set BACKUP_S3_ALLOW_BUCKET_DEFAULT_ENCRYPTION=true to explicitly allow the bucket default key)',
+    );
+  }
+
+  private isClientSideEncryptionEnabled(): boolean {
+    return getBooleanConfig(this.config, 'BACKUP_CLIENT_SIDE_ENCRYPTION', false);
   }
 
   private async rotateExpiredBackups(
@@ -372,3 +605,30 @@ export class DbBackupService {
     return error instanceof Error ? error.message : 'Unknown error';
   }
 }
+
+/**
+ * Database backup encryption & restore notes
+ * ------------------------------------------
+ * Uploads always use SSE-KMS (`ServerSideEncryption: 'aws:kms'`). Configure
+ * `BACKUP_S3_KMS_KEY_ID` with the KMS key id/ARN/alias used to encrypt the
+ * backup objects. If the bucket has a default KMS key and you explicitly
+ * accept relying on it, set `BACKUP_S3_ALLOW_BUCKET_DEFAULT_ENCRYPTION=true`.
+ *
+ * Optional client-side encryption: set `BACKUP_CLIENT_SIDE_ENCRYPTION=true`
+ * and provide `BACKUP_CLIENT_SIDE_KEY` (passphrase used to derive an AES-256
+ * key via scrypt). Optionally set `BACKUP_CLIENT_SIDE_KEY_ID` and
+ * `BACKUP_CLIENT_SIDE_KEY_VERSION` for key rotation bookkeeping. Encrypted
+ * objects are stored with a `.enc` suffix, and a `.enc.meta.json` sidecar
+ * records the algorithm, salt, IV, auth tag, key id/version and checksum.
+ *
+ * Restore procedure:
+ *   1. Download the backup object (and the `.meta.json` sidecar if present).
+ *   2. If the object ends with `.enc`, decrypt it with `decryptBackupFile`
+ *      (or manually: derive key = scryptSync(BACKUP_CLIENT_SIDE_KEY, salt, 32),
+ *      then AES-256-GCM decrypt using the stored IV and auth tag).
+ *   3. Verify the SHA-256 checksum matches the stored value.
+ *   4. Restore with:
+ *        pg_restore --clean --if-exists --no-owner -d "$DATABASE_URL" <file>
+ *   5. Ensure the IAM principal performing the restore has `kms:Decrypt`
+ *      permission on the configured KMS key.
+ */

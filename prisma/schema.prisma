@@ -790,6 +790,11 @@ model EnrollmentLessonUnlock {
   isOverridden Boolean   @default(false)
   overriddenBy String?
   notifiedAt   DateTime?
+  // Issue #461 — notification attempt tracking so persistently failing rows
+  // (e.g. deleted users) are skipped after N failures instead of being
+  // re-selected on every cron tick.
+  notificationAttempts      Int       @default(0)
+  lastNotificationAttemptAt DateTime?
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
 
@@ -801,6 +806,9 @@ model EnrollmentLessonUnlock {
   @@index([unlockAt])
   // Drip notifier cron: `WHERE unlockAt <= now AND notifiedAt IS NULL`.
   @@index([unlockAt, notifiedAt])
+  // Issue #461 — notifier cron query that also filters out exhausted rows:
+  // `WHERE notifiedAt IS NULL AND notificationAttempts < N AND unlockAt <= now`.
+  @@index([notifiedAt, notificationAttempts, unlockAt])
   @@map("enrollment_lesson_unlocks")
 }
 
