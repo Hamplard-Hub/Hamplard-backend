@@ -74,11 +74,20 @@ export class QuestionsController {
     );
   }
 
+  @Get('questions/:id/answers')
+  @ApiOperation({ summary: 'Get a question thread with its answers' })
+  async getQuestionThread(@Param('id') questionId: string) {
+    return this.questionsService.getQuestionThread(questionId);
+  }
+
   @Patch('answers/:id/best')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Mark an answer as the best answer (question author or admin)' })
+  @ApiOperation({
+    summary:
+      'Mark an answer as the best answer (question author, lesson instructor or admin)',
+  })
   async markBestAnswer(
     @Param('id') answerId: string,
     @CurrentUser() user: { id: string; role: UserRole },

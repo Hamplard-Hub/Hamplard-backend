@@ -1,10 +1,11 @@
 import {
   Injectable, NotFoundException, BadRequestException,
-  ForbiddenException, Logger,
+  ForbiddenException, ConflictException, Logger,
 } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { UploadsService } from '../uploads/uploads.service';
+import { AppConfigService } from '../../common/config/app-config.service';
 import { KycStatus, NotificationType, AuditAction, AuditTargetType } from '@prisma/client';
 import { SubmitKycDto } from './dto/submit-kyc.dto';
 import { ReviewKycDto } from './dto/review-kyc.dto';
@@ -28,6 +29,7 @@ export class KycService {
     private readonly prisma: PrismaService,
     private readonly notifications: NotificationsService,
     private readonly uploads: UploadsService,
+    private readonly config: AppConfigService,
   ) {}
 
   // ----------------------------------------------------------
@@ -52,6 +54,39 @@ export class KycService {
       throw new BadRequestException('Your KYC is already approved');
     }
 
+    // Issue #453 — block duplicate in-flight submissions (regression of #157)
+    const inFlight = await this.prisma.kycSubmission.findFirst({
+      where: {
+        instructorId,
+        status: { in: [KycStatus.PENDING, KycStatus.UNDER_REVIEW] },
+      },
+    });
+    if (inFlight) {
+      throw new ConflictException(
+        'You already have a KYC submission awaiting review. Please wait for it to be processed.',
+      );
+    }
+
+    // Issue #453 — enforce a configurable cooldown after a rejection
+    const cooldownHours = this.config.kycRejectionCooldownHours;
+    if (cooldownHours > 0) {
+      const latest = await this.prisma.kycSubmission.findFirst({
+        where: { instructorId },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (latest?.status === KycStatus.REJECTED) {
+        const rejectedAt = latest.reviewedAt ?? latest.createdAt;
+        const cooldownMs = cooldownHours * 60 * 60 * 1000;
+        const elapsedMs = Date.now() - rejectedAt.getTime();
+        if (elapsedMs < cooldownMs) {
+          const remainingHours = Math.ceil((cooldownMs - elapsedMs) / (60 * 60 * 1000));
+          throw new ConflictException(
+            `Your previous KYC submission was rejected. You can resubmit in ${remainingHours} hour(s).`,
+          );
+        }
+      }
+    }
+
     // Save primary document (persist stable origin path; expose CDN URLs in response)
     const primary = await this.uploads.saveKycDocument(documentFile, instructorId);
 
@@ -67,6 +102,7 @@ export class KycService {
         documentType: dto.documentType,
         documentUrl: primary.originUrl,
         additionalUrl: additional?.originUrl ?? null,
+        notes: dto.notes ?? null,
         status: KycStatus.PENDING,
       },
     });
@@ -245,6 +281,20 @@ export class KycService {
     const reviewableStatuses: KycStatus[] = [KycStatus.PENDING, KycStatus.UNDER_REVIEW];
     if (!reviewableStatuses.includes(submission.status)) {
       throw new BadRequestException('Only PENDING or UNDER_REVIEW submissions can be reviewed');
+    }
+
+    // Issue #453 — only the latest submission may be reviewed, otherwise
+    // isVerified (derived from the latest submission) and the notification
+    // sent to the instructor would disagree.
+    const latestSubmission = await this.prisma.kycSubmission.findFirst({
+      where: { instructorId: submission.instructorId },
+      orderBy: { createdAt: 'desc' },
+      select: { id: true },
+    });
+    if (latestSubmission && latestSubmission.id !== submission.id) {
+      throw new ConflictException(
+        'Only the latest KYC submission for an instructor can be reviewed',
+      );
     }
 
     const finalStatuses: KycStatus[] = [KycStatus.APPROVED, KycStatus.REJECTED];

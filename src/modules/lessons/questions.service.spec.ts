@@ -286,6 +286,33 @@ describe('QuestionsService', () => {
       expect(result.isBestAnswer).toBe(true);
     });
 
+    it('allows the course instructor to mark an answer as the best answer', async () => {
+      mockPrisma.answer.findUnique.mockResolvedValue({
+        ...mockAnswer,
+        question: {
+          id: 'q-1',
+          authorId: 'author-1',
+          lesson: mockLesson,
+        },
+      });
+      mockPrisma.$transaction.mockImplementation(async (cb) => {
+        const tx = {
+          answer: {
+            updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+            update: jest.fn().mockResolvedValue({ ...mockAnswer, isBestAnswer: true }),
+          },
+        };
+        return cb(tx);
+      });
+
+      const result = await service.markBestAnswer(
+        'ans-1',
+        'instructor-1',
+        UserRole.INSTRUCTOR,
+      );
+      expect(result.isBestAnswer).toBe(true);
+    });
+
     it('throws ForbiddenException if a user other than author or admin tries to mark best answer', async () => {
       mockPrisma.answer.findUnique.mockResolvedValue(mockAnswer);
 
@@ -300,6 +327,126 @@ describe('QuestionsService', () => {
       await expect(
         service.markBestAnswer('missing-ans', 'author-1', UserRole.STUDENT),
       ).rejects.toThrow(NotFoundException);
+    });
+  });
+
+  describe('unified permission rules', () => {
+    const dto = {
+      title: 'Question title',
+      content: 'Question content',
+    };
+
+    it('enforces enrollment for asking questions on paid lessons', async () => {
+      mockPrisma.lesson.findUnique.mockResolvedValue(mockLesson);
+      mockPrisma.enrollment.findUnique.mockResolvedValue(null);
+
+      await expect(
+        service.createQuestion('lesson-1', 'student-1', UserRole.STUDENT, dto),
+      ).rejects.toThrow(ForbiddenException);
+      expect(mockPrisma.enrollment.findUnique).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            userId_courseId: {
+              userId: 'student-1',
+              courseId: 'course-1',
+            },
+          }),
+        }),
+      );
+    });
+
+    it('enforces enrollment for answering questions on paid lessons', async () => {
+      mockPrisma.question.findUnique.mockResolvedValue({
+        id: 'q-1',
+        authorId: 'student-1',
+        lesson: mockLesson,
+      });
+      mockPrisma.enrollment.findUnique.mockResolvedValue(null);
+
+      await expect(
+        service.createAnswer(
+          'q-1',
+          'student-2',
+          UserRole.STUDENT,
+          { content: 'Answer content' },
+        ),
+      ).rejects.toThrow(ForbiddenException);
+      expect(mockPrisma.enrollment.findUnique).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            userId_courseId: {
+              userId: 'student-2',
+              courseId: 'course-1',
+            },
+          }),
+        }),
+      );
+    });
+
+    it('allows the course instructor to answer without enrollment check', async () => {
+      mockPrisma.question.findUnique.mockResolvedValue({
+        id: 'q-1',
+        authorId: 'student-1',
+        lesson: mockLesson,
+      });
+      mockPrisma.answer.create.mockResolvedValue({
+        id: 'ans-1',
+        questionId: 'q-1',
+        authorId: 'instructor-1',
+        content: 'Instructor answer',
+      });
+
+      const result = await service.createAnswer(
+        'q-1',
+        'instructor-1',
+        UserRole.INSTRUCTOR,
+        { content: 'Instructor answer' },
+      );
+
+      expect(result.id).toBe('ans-1');
+      expect(mockPrisma.enrollment.findUnique).not.toHaveBeenCalled();
+    });
+
+    it('allows an admin to answer without enrollment check', async () => {
+      mockPrisma.question.findUnique.mockResolvedValue({
+        id: 'q-1',
+        authorId: 'student-1',
+        lesson: mockLesson,
+      });
+      mockPrisma.answer.create.mockResolvedValue({
+        id: 'ans-1',
+        questionId: 'q-1',
+        authorId: 'admin-1',
+        content: 'Admin answer',
+      });
+
+      const result = await service.createAnswer(
+        'q-1',
+        'admin-1',
+        UserRole.ADMIN,
+        { content: 'Admin answer' },
+      );
+
+      expect(result.id).toBe('ans-1');
+      expect(mockPrisma.enrollment.findUnique).not.toHaveBeenCalled();
+    });
+
+    it('does not allow an instructor of a different course to mark best answer', async () => {
+      mockPrisma.answer.findUnique.mockResolvedValue({
+        id: 'ans-1',
+        questionId: 'q-1',
+        authorId: 'student-2',
+        isBestAnswer: false,
+        question: {
+          id: 'q-1',
+          authorId: 'author-1',
+          lesson: mockLesson,
+        },
+      });
+
+      await expect(
+        service.markBestAnswer('ans-1', 'other-instructor', UserRole.INSTRUCTOR),
+      ).rejects.toThrow(ForbiddenException);
     });
   });
 });

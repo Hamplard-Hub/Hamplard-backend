@@ -86,9 +86,16 @@ export class UsersService {
    * @param adminId - Admin performing the ban
    * @param reason - Reason for the ban
    * @param ipAddress - IP address of the admin (for audit log)
+   * @param notes - Optional internal notes about the ban (persisted on the user record)
    * @returns Updated user
    */
-  async banUser(userId: string, adminId: string, reason: string, ipAddress?: string) {
+  async banUser(
+    userId: string,
+    adminId: string,
+    reason: string,
+    ipAddress?: string,
+    notes?: string,
+  ) {
     // Verify user exists and is not already banned
     const user = await this.prisma.user.findUnique({ where: { id: userId } });
     if (!user) {
@@ -111,6 +118,7 @@ export class UsersService {
         isBanned: true,
         bannedAt: new Date(),
         banReason: reason,
+        banNotes: notes ?? null,
         // Also clear suspension if any
         isSuspended: false,
         suspendedAt: null,
@@ -130,6 +138,7 @@ export class UsersService {
         targetId: userId,
         metadata: {
           reason,
+          notes: notes ?? null,
           userEmail: user.email,
           userName: user.name,
           stellarAddress: user.stellarAddress,
@@ -167,6 +176,7 @@ export class UsersService {
         isBanned: false,
         bannedAt: null,
         banReason: null,
+        banNotes: null,
       },
     });
 
@@ -185,6 +195,7 @@ export class UsersService {
           userName: user.name,
           stellarAddress: user.stellarAddress,
           previousBanReason: user.banReason,
+          previousBanNotes: user.banNotes,
           bannedAt: user.bannedAt,
         },
         ipAddress,
@@ -336,6 +347,7 @@ export class UsersService {
         isBanned: true,
         bannedAt: true,
         banReason: true,
+        banNotes: true,
         isSuspended: true,
         suspendedAt: true,
         suspendedUntil: true,
@@ -371,6 +383,7 @@ export class UsersService {
       isActive: !user.isBanned && !user.isSuspended,
       isBanned: user.isBanned,
       banReason: user.banReason,
+      banNotes: user.banNotes,
       bannedAt: user.bannedAt,
       isSuspended: user.isSuspended,
       suspensionReason: user.suspensionReason,
