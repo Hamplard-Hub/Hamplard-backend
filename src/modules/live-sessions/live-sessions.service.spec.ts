@@ -178,6 +178,76 @@ describe('LiveSessionsService', () => {
       expect(res.id).toBe('rsvp-1');
     });
 
+    it('should not overbook when 10 RSVPs race for the last seat', async () => {
+      const capacity = 1;
+      const rsvps: Array<{ id: string; sessionId: string; studentId: string }> = [];
+      let lock: Promise<void> = Promise.resolve();
+
+      // Serialize access to the session row, mimicking a row lock / serializable tx.
+      const withRowLock = async <T>(fn: () => Promise<T>): Promise<T> => {
+        const previous = lock;
+        let release!: () => void;
+        lock = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        await previous;
+        try {
+          return await fn();
+        } finally {
+          release();
+        }
+      };
+
+      const txClient = {
+        liveSession: {
+          findUnique: jest.fn().mockResolvedValue({
+            id: 'sess-1',
+            courseId: 'course-1',
+            capacity,
+          }),
+        },
+        enrollment: {
+          findUnique: jest.fn().mockResolvedValue({ id: 'enr-1' }),
+        },
+        liveSessionRsvp: {
+          count: jest.fn(async ({ where }: any) => {
+            await Promise.resolve();
+            return rsvps.filter((r) => r.sessionId === where.sessionId).length;
+          }),
+          create: jest.fn(async ({ data }: any) => {
+            await Promise.resolve();
+            const rsvp = { id: `rsvp-${rsvps.length + 1}`, ...data };
+            rsvps.push(rsvp);
+            return rsvp;
+          }),
+        },
+      };
+
+      mockPrisma.$transaction = jest.fn(async (arg: any) => {
+        if (typeof arg === 'function') {
+          return withRowLock(() => arg(txClient));
+        }
+        return arg;
+      });
+
+      const students = Array.from({ length: 10 }, (_, i) => ({ id: `student-${i + 1}` }));
+
+      const results = await Promise.allSettled(
+        students.map((student) => service.rsvpToSession(student, 'sess-1')),
+      );
+
+      const fulfilled = results.filter((r) => r.status === 'fulfilled');
+      const rejected = results.filter(
+        (r): r is PromiseRejectedResult => r.status === 'rejected',
+      );
+
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(9);
+      rejected.forEach((r) => expect(r.reason).toBeInstanceOf(ConflictException));
+      expect(rsvps).toHaveLength(1);
+      expect(await txClient.liveSessionRsvp.count({ where: { sessionId: 'sess-1' } })).toBe(1);
+    });
+
     describe('read access to session meeting links', () => {
       const sessionRecord = (overrides: Record<string, any> = {}) => ({
         id: 'session-1',

@@ -313,8 +313,8 @@ model User {
   quizAttempts        QuizAttempt[]
   quizSessions        QuizSession[]
   payouts             Payout[]              @relation("Payouts")
-  reportsFiled        AbuseReport[]         @relation("ReportsFiled")
-  reportsHandled      AbuseReport[]         @relation("ReportsHandled")
+  reportsFiled        ModerationFlag[]      @relation("ReportsFiled")
+  reportsHandled      ModerationFlag[]      @relation("ReportsHandled")
   reviews             CourseReview[]
   discussionComments  DiscussionComment[]
   fraudFlags          EnrollmentFraudFlag[] @relation("StudentFraudFlags")
@@ -1234,7 +1234,12 @@ model KycSubmission {
   @@map("kyc_submissions")
 }
 
-model AbuseReport {
+// Issue #459: the legacy `AbuseReport` model (table `abuse_reports`, served by
+// the removed `/reports` controller) has been consolidated into the single
+// moderation flag queue below. Historical rows were copied into
+// `moderation_flags` by the migration that introduced this model; the
+// `abuse_reports` table is dropped once the copy is verified.
+model ModerationFlag {
   id             String           @id @default(uuid())
   reporterId     String
   targetType     ReportTargetType
@@ -1246,6 +1251,8 @@ model AbuseReport {
   resolvedById   String?
   resolutionNote String?
   resolvedAt     DateTime?
+  // Set when the row was migrated from the legacy `abuse_reports` table (#459).
+  legacyReportId String?          @unique
   createdAt      DateTime         @default(now())
   updatedAt      DateTime         @updatedAt
 
@@ -1256,7 +1263,9 @@ model AbuseReport {
   @@index([targetType, targetId])
   @@index([status])
   @@index([reporterId])
-  @@map("abuse_reports")
+  // Moderation queue: `WHERE status IN (...) ORDER BY createdAt`.
+  @@index([status, createdAt])
+  @@map("moderation_flags")
 }
 
 model CourseReview {
@@ -1687,7 +1696,7 @@ enum AuditAction {
   COUPON_UPDATED
   COUPON_DEACTIVATED
 
-  // Abuse reports
+  // Moderation flags (consolidated abuse reports, issue #459)
   REPORT_RESOLVED
   REPORT_DISMISSED
 
@@ -1719,6 +1728,7 @@ enum AuditTargetType {
   PAYOUT
   COUPON
   ABUSE_REPORT
+  MODERATION_FLAG
   TAG
   CERTIFICATE
 }

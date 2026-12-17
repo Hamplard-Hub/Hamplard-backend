@@ -1,7 +1,5 @@
 // reports.module.ts
 import { Module } from '@nestjs/common';
-import { ReportsController } from './reports.controller';
-import { ReportsService } from './reports.service';
 import { EngagementReportController } from './engagement-report.controller';
 import { EngagementReportService } from './engagement-report.service';
 import { RevenueReportController } from './revenue-report.controller';
@@ -15,7 +13,6 @@ import { InstructorDashboardService } from './instructor-dashboard.service';
 
 @Module({
   controllers: [
-    ReportsController,
     EngagementReportController,
     RevenueReportController,
     TopCoursesController,
@@ -23,7 +20,6 @@ import { InstructorDashboardService } from './instructor-dashboard.service';
     InstructorDashboardController,
   ],
   providers: [
-    ReportsService,
     EngagementReportService,
     RevenueReportService,
     TopCoursesService,
@@ -31,7 +27,6 @@ import { InstructorDashboardService } from './instructor-dashboard.service';
     InstructorDashboardService,
   ],
   exports: [
-    ReportsService,
     EngagementReportService,
     RevenueReportService,
     TopCoursesService,

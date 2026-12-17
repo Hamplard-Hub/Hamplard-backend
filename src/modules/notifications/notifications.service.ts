@@ -8,6 +8,7 @@ import { NotificationType, UserRole } from '@prisma/client';
 import { QueueService } from '../../common/queue/queue.service';
 import { CronMonitorService } from '../cron-monitor/cron-monitor.service';
 import { UpdateNotificationPreferenceDto } from './dto/update-notification-preference.dto';
+import { getBooleanConfig } from '../../common/utils/config.utils';
 
 type ChannelState = { email: boolean; push: boolean; inApp: boolean };
 
@@ -24,10 +25,18 @@ export class NotificationsService {
     private readonly queueService: QueueService,
     @Optional() private readonly cronMonitor?: CronMonitorService,
   ) {
+    const rawPort = this.config.get<string | number>('SMTP_PORT');
+    const parsedPort = rawPort === undefined || rawPort === null || rawPort === '' ? 587 : Number(rawPort);
+    const port = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 587;
+    if (rawPort !== undefined && rawPort !== null && rawPort !== '' && port !== parsedPort) {
+      this.logger.warn(`Invalid SMTP_PORT "${rawPort}", falling back to 587`);
+    }
+
     this.transporter = nodemailer.createTransport({
       host: this.config.get('SMTP_HOST'),
-      port: this.config.get<number>('SMTP_PORT', 587),
-      secure: false,
+      port,
+      secure: getBooleanConfig(this.config, 'SMTP_SECURE', false),
+      requireTLS: getBooleanConfig(this.config, 'SMTP_REQUIRE_TLS', false),
       auth: {
         user: this.config.get('SMTP_USER'),
         pass: this.config.get('SMTP_PASS'),

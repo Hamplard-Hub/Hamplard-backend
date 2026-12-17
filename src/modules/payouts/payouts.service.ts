@@ -149,34 +149,83 @@ export class PayoutsService {
 
   /**
    * Export summary statement of payouts for an instructor.
+   *
+   * Totals are computed with a Prisma groupBy over the full filter (never over a
+   * truncated page), and rows are fetched in cursor-based batches so large
+   * histories are exported completely rather than silently cut off at 1,000 rows.
    */
   async exportPayoutStatement(
     requestingUser: any,
     instructorId: string,
     query: PayoutQueryDto,
   ) {
-    const history = await this.getInstructorPayoutHistory(
-      requestingUser,
-      instructorId,
-      { ...query, limit: 1000, page: 1 },
-    );
+    if (
+      requestingUser.id !== instructorId &&
+      requestingUser.role !== UserRole.ADMIN
+    ) {
+      throw new ForbiddenException(
+        'Access denied: You can only view your own payout history',
+      );
+    }
 
-    const payouts = history.data;
+    const { status, startDate, endDate } = query;
+    const where: Prisma.PayoutWhereInput = { instructorId };
 
-    let totalAmountCompleted = 0;
-    let totalAmountPending = 0;
+    if (status) {
+      where.status = status;
+    }
 
-    payouts.forEach((p) => {
-      const amt = Number(p.amount);
-      if (p.status === PayoutStatus.COMPLETED) {
-        totalAmountCompleted += amt;
-      } else if (
-        p.status === PayoutStatus.PENDING ||
-        p.status === PayoutStatus.PROCESSING
-      ) {
-        totalAmountPending += amt;
-      }
+    if (startDate || endDate) {
+      where.createdAt = {};
+      if (startDate) where.createdAt.gte = new Date(startDate);
+      if (endDate) where.createdAt.lte = new Date(endDate);
+    }
+
+    // Aggregate over the full filter so totals are never based on a truncated page.
+    const grouped = await this.prisma.payout.groupBy({
+      by: ['status'],
+      where,
+      _sum: { amount: true },
+      _count: { _all: true },
     });
+
+    let totalPayoutsCount = 0;
+    let totalCompletedAmount = new Prisma.Decimal(0);
+    let totalPendingAmount = new Prisma.Decimal(0);
+
+    for (const group of grouped) {
+      const count = group._count._all;
+      const sum = new Prisma.Decimal(group._sum.amount ?? 0);
+      totalPayoutsCount += count;
+
+      if (group.status === PayoutStatus.COMPLETED) {
+        totalCompletedAmount = totalCompletedAmount.add(sum);
+      } else if (
+        group.status === PayoutStatus.PENDING ||
+        group.status === PayoutStatus.PROCESSING
+      ) {
+        totalPendingAmount = totalPendingAmount.add(sum);
+      }
+    }
+
+    // Fetch all matching rows in cursor-based batches.
+    const batchSize = 500;
+    const payouts: any[] = [];
+    let cursor: { id: string } | undefined;
+
+    while (true) {
+      const batch = await this.prisma.payout.findMany({
+        where,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take: batchSize,
+        ...(cursor ? { cursor, skip: 1 } : {}),
+      });
+
+      payouts.push(...batch);
+
+      if (batch.length < batchSize) break;
+      cursor = { id: batch[batch.length - 1].id };
+    }
 
     return {
       statementDate: new Date(),
@@ -186,9 +235,10 @@ export class PayoutsService {
         endDate: query.endDate ?? null,
       },
       summary: {
-        totalPayoutsCount: payouts.length,
-        totalCompletedAmount: totalAmountCompleted,
-        totalPendingAmount: totalAmountPending,
+        totalPayoutsCount,
+        exportedRowsCount: payouts.length,
+        totalCompletedAmount: totalCompletedAmount.toNumber(),
+        totalPendingAmount: totalPendingAmount.toNumber(),
         currency: 'USDC',
       },
       payouts,
