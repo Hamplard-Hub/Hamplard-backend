@@ -53,3 +53,57 @@ jobs:
           path: coverage/
           if-no-files-found: warn
           retention-days: 14
+
+  prisma-drift:
+    name: Prisma migration drift
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: postgresql://hamplard:password@localhost:5432/hamplard_db
+      SHADOW_DATABASE_URL: postgresql://hamplard:password@localhost:5432/hamplard_shadow
+
+    # Disposable database that Prisma resets and replays prisma/migrations into.
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: hamplard
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: hamplard_shadow
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U hamplard -d hamplard_shadow"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check schema.prisma matches prisma/migrations
+        run: |
+          set +e
+          npx prisma migrate diff \
+            --from-migrations prisma/migrations \
+            --to-schema-datamodel prisma/schema.prisma \
+            --shadow-database-url "$SHADOW_DATABASE_URL" \
+            --script \
+            --exit-code > drift.sql
+          status=$?
+          set -e
+          if [ "$status" -eq 2 ]; then
+            echo "::error file=prisma/schema.prisma::schema.prisma has changes that no migration creates. Run \`npx prisma migrate dev --name <change>\` and commit the generated migration."
+            cat drift.sql
+            { echo '### Prisma migration drift'; echo; echo 'SQL a new migration needs to contain:'; echo; echo '```sql'; cat drift.sql; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
