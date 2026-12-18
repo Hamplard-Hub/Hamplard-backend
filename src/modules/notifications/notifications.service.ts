@@ -8,7 +8,7 @@ import { NotificationType, UserRole } from '@prisma/client';
 import { QueueService } from '../../common/queue/queue.service';
 import { CronMonitorService } from '../cron-monitor/cron-monitor.service';
 import { UpdateNotificationPreferenceDto } from './dto/update-notification-preference.dto';
-import { getBooleanConfig } from '../../common/utils/config.utils';
+import { getBooleanConfig } from '../../common/config/env.util';
 
 type ChannelState = { email: boolean; push: boolean; inApp: boolean };
 
