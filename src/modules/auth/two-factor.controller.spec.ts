@@ -5,6 +5,7 @@ import { ConfigService } from '@nestjs/config';
 import { TwoFactorController } from './two-factor.controller';
 import { TwoFactorService } from './two-factor.service';
 import { Admin2faGuard, SKIP_ADMIN_2FA_CHECK } from '../../common/guards/admin-2fa.guard';
+import { RolesGuard, ROLES_KEY } from '../../common/guards/roles.guard';
 import { UserRole } from '@prisma/client';
 
 describe('TwoFactorController — Admin 2FA Guard Integration', () => {
@@ -257,6 +258,48 @@ describe('TwoFactorController — Admin 2FA Guard Integration', () => {
       } as any;
       jest.spyOn(reflector, 'getAllAndOverride').mockReturnValue(false);
       expect(guard.canActivate(disableContext)).toBe(true);
+    });
+  });
+
+  // Issue #475 — students can manage their own 2FA.
+  describe('Student access', () => {
+    it('does not restrict the controller to specific roles', () => {
+      expect(Reflect.getMetadata(ROLES_KEY, TwoFactorController)).toBeUndefined();
+      const rolesGuard = new RolesGuard(new Reflector());
+      [controller.setup, controller.enable, controller.disable, controller.status].forEach((handler) => {
+        const context = {
+          switchToHttp: () => ({ getRequest: () => ({ user: { id: 'student-1', role: UserRole.STUDENT } }) }),
+          getHandler: () => handler,
+          getClass: () => TwoFactorController,
+        } as any;
+        expect(rolesGuard.canActivate(context)).toBe(true);
+      });
+    });
+
+    it('lets a student without 2FA through the admin 2FA guard on every endpoint', () => {
+      const studentWithout2fa = { id: 'student-1', role: UserRole.STUDENT, twoFactorEnabled: false };
+
+      [controller.setup, controller.enable, controller.disable, controller.status].forEach((handler) => {
+        const context = {
+          switchToHttp: () => ({ getRequest: () => ({ user: studentWithout2fa }) }),
+          getHandler: () => handler,
+          getClass: () => TwoFactorController,
+        } as any;
+        jest.spyOn(reflector, 'getAllAndOverride').mockReturnValue(false);
+        expect(guard.canActivate(context)).toBe(true);
+      });
+    });
+
+    it('forwards student setup, enable, disable and status calls to the service', () => {
+      controller.setup('student-1');
+      controller.enable('student-1', { code: '123456' } as any);
+      controller.status('student-1');
+      controller.disable('student-1', { code: '654321' } as any);
+
+      expect(mockTwoFactorService.generateSecret).toHaveBeenCalledWith('student-1');
+      expect(mockTwoFactorService.enable).toHaveBeenCalledWith('student-1', '123456');
+      expect(mockTwoFactorService.getStatus).toHaveBeenCalledWith('student-1');
+      expect(mockTwoFactorService.disable).toHaveBeenCalledWith('student-1', '654321');
     });
   });
 });
