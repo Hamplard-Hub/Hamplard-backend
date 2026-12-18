@@ -1,6 +1,6 @@
 import {
   Controller, Get, Post, Put, Patch, Delete, Body, Param,
-  Query, UseGuards, UseInterceptors, HttpCode, HttpStatus,
+  Query, UseGuards, UseInterceptors, HttpCode, HttpStatus, Ip,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth, ApiQuery } from '@nestjs/swagger';
 import { CoursesService, CourseActor } from './courses.service';
@@ -12,6 +12,7 @@ import { SubmitCourseDto } from './dto/submit-course.dto';
 import { CreateAnnouncementDto } from './dto/create-announcement.dto';
 import { ChangeCourseStatusDto } from './dto/change-course-status.dto';
 import { RejectCourseDto } from './dto/reject-course.dto';
+import { SetPlatformFeeDto } from './dto/set-platform-fee.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../../common/guards/roles.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -186,6 +187,20 @@ export class CoursesController {
     @Body() dto: RejectCourseDto,
   ) {
     return this.coursesService.reject(id, adminId, dto.reason);
+  }
+
+  @Patch(':id/platform-fee')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Admin overrides the platform fee percentage (0–100) for a course' })
+  setPlatformFee(
+    @Param('id') id: string,
+    @CurrentUser('id') adminId: string,
+    @Body() dto: SetPlatformFeeDto,
+    @Ip() ipAddress: string,
+  ) {
+    return this.coursesService.setPlatformFee(id, dto.platformFeePercent, adminId, ipAddress);
   }
 
   // -------------------------------------------------------

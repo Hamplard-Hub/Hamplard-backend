@@ -3,13 +3,21 @@ import {
   Injectable, NotFoundException, BadRequestException,
   ConflictException, ForbiddenException, Logger,
 } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { CourseStatus, Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { CreateBundleDto } from './dto/create-bundle.dto';
+import { UpdateBundleDto } from './dto/update-bundle.dto';
 import { EnrollBundleDto } from './dto/enroll-bundle.dto';
 import { EnrollmentsService } from '../enrollments/enrollments.service';
 import { FraudCheckResult } from '../enrollments/fraud-detection.service';
 import { buildPricingSnapshot } from '../enrollments/pricing-snapshot';
+
+/** Authenticated caller as attached to the request by JwtStrategy. */
+export interface BundleActor {
+  id: string;
+  stellarAddress?: string | null;
+  role: UserRole;
+}
 
 @Injectable()
 export class BundlesService {
@@ -60,6 +68,86 @@ export class BundlesService {
 
     this.logger.log(`Bundle created: ${bundle.id} by ${instructorAddress}`);
     return bundle;
+  }
+
+  // ----------------------------------------------------------
+  // UPDATE / DEACTIVATE (issue #479 — bundle owner or admin)
+  // ----------------------------------------------------------
+
+  /** Only the instructor who owns the bundle, or an admin, may manage it. */
+  private assertBundleOwner(bundle: { instructorAddress: string }, user: BundleActor): void {
+    if (user.role === UserRole.ADMIN) return;
+    if (!user.stellarAddress || bundle.instructorAddress !== user.stellarAddress) {
+      throw new ForbiddenException('You can only manage your own bundles');
+    }
+  }
+
+  async update(bundleId: string, user: BundleActor, dto: UpdateBundleDto) {
+    const bundle = await this.prisma.bundle.findUnique({
+      where: { id: bundleId },
+      include: { courses: { include: { course: true } } },
+    });
+    if (!bundle) throw new NotFoundException('Bundle not found');
+    this.assertBundleOwner(bundle, user);
+
+    let courses = bundle.courses.map(({ course }) => course);
+    if (dto.courseIds) {
+      courses = await this.prisma.course.findMany({ where: { id: { in: dto.courseIds } } });
+      if (courses.length !== dto.courseIds.length) {
+        throw new NotFoundException('One or more courses in the bundle were not found');
+      }
+      // Admins edit on the owner's behalf, so courses must still belong to the bundle's instructor.
+      if (courses.some((c) => c.instructorAddress !== bundle.instructorAddress)) {
+        throw new ForbiddenException('A bundle can only contain courses owned by its instructor');
+      }
+    }
+
+    if (dto.price !== undefined || dto.courseIds) {
+      const price = dto.price ?? Number(bundle.price);
+      const individualTotal = courses.reduce((sum, c) => sum + Number(c.price), 0);
+      if (price >= individualTotal) {
+        throw new BadRequestException(
+          `Bundle price (${price}) must be less than the sum of individual course prices (${individualTotal})`,
+        );
+      }
+    }
+
+    // A single nested write, so replacing the course list is atomic.
+    const updated = await this.prisma.bundle.update({
+      where: { id: bundleId },
+      data: {
+        title: dto.title,
+        description: dto.description,
+        price: dto.price,
+        thumbnailUrl: dto.thumbnailUrl,
+        ...(dto.courseIds && {
+          courses: {
+            deleteMany: {},
+            create: dto.courseIds.map((courseId) => ({ courseId })),
+          },
+        }),
+      },
+      include: { courses: { include: { course: true } } },
+    });
+
+    this.logger.log(`Bundle updated: ${bundleId} by ${user.id}`);
+    return updated;
+  }
+
+  /** Takes a bundle off sale. Existing bundle enrollments are kept. Idempotent. */
+  async deactivate(bundleId: string, user: BundleActor) {
+    const bundle = await this.prisma.bundle.findUnique({ where: { id: bundleId } });
+    if (!bundle) throw new NotFoundException('Bundle not found');
+    this.assertBundleOwner(bundle, user);
+
+    if (!bundle.isActive) return bundle;
+
+    const updated = await this.prisma.bundle.update({
+      where: { id: bundleId },
+      data: { isActive: false },
+    });
+    this.logger.log(`Bundle deactivated: ${bundleId} by ${user.id}`);
+    return updated;
   }
 
   // ----------------------------------------------------------
@@ -119,6 +207,20 @@ export class BundlesService {
   async enroll(studentId: string, bundleId: string, dto: EnrollBundleDto) {
     const bundle = await this.findOne(bundleId);
     if (!bundle.isActive) throw new BadRequestException('This bundle is no longer available');
+
+    // Issue #479 — a bundle is only for sale while every course in it is ACTIVE.
+    // Checked for all courses, including ones the student already owns, so the
+    // price paid never covers a course that is paused, archived or unpublished.
+    const unavailable = bundle.courses
+      .map(({ course }) => course)
+      .filter((course) => course.status !== CourseStatus.ACTIVE);
+    if (unavailable.length > 0) {
+      throw new BadRequestException(
+        `This bundle cannot be purchased because it includes courses that are not available: ${unavailable
+          .map((c) => c.id)
+          .join(', ')}`,
+      );
+    }
 
     const existing = await this.prisma.bundleEnrollment.findUnique({
       where: { bundleId_studentId: { bundleId, studentId } },

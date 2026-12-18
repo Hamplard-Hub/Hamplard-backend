@@ -1,6 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { BadRequestException, ForbiddenException } from '@nestjs/common';
-import { CourseStatus, Prisma } from '@prisma/client';
+import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { CourseStatus, Prisma, UserRole } from '@prisma/client';
 import { BundlesService } from './bundles.service';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { EnrollmentsService } from '../enrollments/enrollments.service';
@@ -27,9 +27,10 @@ describe('BundlesService', () => {
   };
 
   const mockPrisma = {
-    bundle: { findUnique: jest.fn() },
+    bundle: { findUnique: jest.fn(), update: jest.fn() },
     bundleEnrollment: { findUnique: jest.fn() },
     enrollment: { findMany: jest.fn() },
+    course: { findMany: jest.fn() },
     $transaction: jest.fn((fn: (t: typeof tx) => unknown) => fn(tx)),
   };
 
@@ -152,6 +153,111 @@ describe('BundlesService', () => {
       expect(mockEnrollments.runPreEnrollmentChecks).toHaveBeenCalledTimes(2);
       expect(tx.enrollment.createMany).toHaveBeenCalledTimes(2);
       expect(mockEnrollments.runPostEnrollmentSteps).toHaveBeenCalledTimes(2);
+    });
+
+    // Issue #479
+    it.each([CourseStatus.PAUSED, CourseStatus.ARCHIVED, CourseStatus.DRAFT, CourseStatus.PENDING])(
+      'blocks the purchase when an included course is %s, before verifying payment',
+      async (status) => {
+        mockPrisma.bundle.findUnique.mockResolvedValue({
+          ...bundle,
+          courses: [{ course: courseA }, { course: { ...courseB, status } }, { course: courseC }],
+        });
+
+        await expect(service.enroll('student-1', 'bundle-1', dto)).rejects.toThrow(/course-b/);
+        expect(mockEnrollments.verifyPaymentTransactionBasic).not.toHaveBeenCalled();
+        expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+      },
+    );
+
+    it('blocks the purchase even when the non-ACTIVE course is one the student already owns', async () => {
+      mockPrisma.bundle.findUnique.mockResolvedValue({
+        ...bundle,
+        courses: [{ course: courseA }, { course: { ...courseB, status: CourseStatus.PAUSED } }, { course: courseC }],
+      });
+      mockPrisma.enrollment.findMany.mockResolvedValue([{ courseId: 'course-b' }]);
+
+      await expect(service.enroll('student-1', 'bundle-1', dto)).rejects.toBeInstanceOf(BadRequestException);
+      expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+    });
+  });
+
+  // Issue #479
+  describe('update / deactivate', () => {
+    const owner = { id: 'inst-1', stellarAddress: 'GINST', role: UserRole.INSTRUCTOR };
+    const other = { id: 'inst-2', stellarAddress: 'GOTHER', role: UserRole.INSTRUCTOR };
+    const admin = { id: 'admin-1', stellarAddress: 'GADMIN', role: UserRole.ADMIN };
+    const stored = { ...bundle, instructorAddress: 'GINST', price: new Prisma.Decimal(79.99) };
+
+    beforeEach(() => {
+      mockPrisma.bundle.findUnique.mockResolvedValue(stored);
+      mockPrisma.bundle.update.mockImplementation(({ data }) => Promise.resolve({ ...stored, ...data }));
+    });
+
+    it('lets the owner update the title and price', async () => {
+      await service.update('bundle-1', owner, { title: 'New title', price: 50 });
+
+      expect(mockPrisma.bundle.update).toHaveBeenCalledWith(expect.objectContaining({
+        where: { id: 'bundle-1' },
+        data: expect.objectContaining({ title: 'New title', price: 50 }),
+      }));
+      expect(mockPrisma.bundle.update.mock.calls[0][0].data.courses).toBeUndefined();
+    });
+
+    it('lets an admin update a bundle they do not own', async () => {
+      await service.update('bundle-1', admin, { title: 'Admin edit' });
+      expect(mockPrisma.bundle.update).toHaveBeenCalled();
+    });
+
+    it('forbids another instructor from updating or deactivating', async () => {
+      await expect(service.update('bundle-1', other, { title: 'x' })).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(service.deactivate('bundle-1', other)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(mockPrisma.bundle.update).not.toHaveBeenCalled();
+    });
+
+    it('returns 404 for an unknown bundle', async () => {
+      mockPrisma.bundle.findUnique.mockResolvedValue(null);
+      await expect(service.update('nope', owner, { title: 'x' })).rejects.toBeInstanceOf(NotFoundException);
+      await expect(service.deactivate('nope', owner)).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it('rejects a price that is not below the sum of course prices', async () => {
+      await expect(service.update('bundle-1', owner, { price: 100 })).rejects.toBeInstanceOf(BadRequestException);
+      expect(mockPrisma.bundle.update).not.toHaveBeenCalled();
+    });
+
+    it('replaces the course list when courseIds are sent', async () => {
+      mockPrisma.course.findMany.mockResolvedValue([courseA, courseB]);
+
+      await service.update('bundle-1', owner, { courseIds: ['course-a', 'course-b'], price: 70 });
+
+      expect(mockPrisma.bundle.update.mock.calls[0][0].data.courses).toEqual({
+        deleteMany: {},
+        create: [{ courseId: 'course-a' }, { courseId: 'course-b' }],
+      });
+    });
+
+    it("rejects courses that do not belong to the bundle's instructor, even for admins", async () => {
+      mockPrisma.course.findMany.mockResolvedValue([courseA, { ...courseB, instructorAddress: 'GOTHER' }]);
+
+      await expect(
+        service.update('bundle-1', admin, { courseIds: ['course-a', 'course-b'] }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(mockPrisma.bundle.update).not.toHaveBeenCalled();
+    });
+
+    it('lets the owner deactivate a bundle', async () => {
+      const result = await service.deactivate('bundle-1', owner);
+
+      expect(mockPrisma.bundle.update).toHaveBeenCalledWith({ where: { id: 'bundle-1' }, data: { isActive: false } });
+      expect(result.isActive).toBe(false);
+    });
+
+    it('is a no-op when the bundle is already inactive', async () => {
+      mockPrisma.bundle.findUnique.mockResolvedValue({ ...stored, isActive: false });
+
+      await service.deactivate('bundle-1', admin);
+      expect(mockPrisma.bundle.update).not.toHaveBeenCalled();
     });
   });
 });
