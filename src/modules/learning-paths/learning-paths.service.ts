@@ -4,13 +4,19 @@ import {
   ConflictException,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
-import { EnrollmentStatus, LearningPathStatus, Prisma } from '@prisma/client';
+import { EnrollmentStatus, LearningPath, LearningPathStatus, Prisma, UserRole } from '@prisma/client';
 import { buildPaginationMeta, normalizePagination } from '../../common/dto/pagination.dto';
 import { PathCertificatesService } from '../certificates/path-certificates.service';
 import { CreatePathDto } from './dto/create-path.dto';
 import { UpdatePathDto } from './dto/update-path.dto';
+
+export interface PathActor {
+  id: string;
+  role: UserRole;
+}
 
 @Injectable()
 export class LearningPathsService {
@@ -66,6 +72,42 @@ export class LearningPathsService {
     return path;
   }
 
+  private async findPathForEdit(id: string, actor: PathActor) {
+    const path = await this.prisma.learningPath.findUnique({
+      where: { id },
+      include: {
+        createdBy: { select: { id: true, role: true } },
+        courses: { orderBy: { position: 'asc' }, select: { courseId: true } },
+      },
+    });
+    if (!path) throw new NotFoundException(`Learning path ${id} not found`);
+    if (
+      actor.role !== UserRole.ADMIN &&
+      (actor.role !== UserRole.INSTRUCTOR ||
+        path.createdById !== actor.id ||
+        path.status !== LearningPathStatus.DRAFT)
+    ) {
+      throw new ForbiddenException('Instructors can edit only their own draft paths');
+    }
+    return path;
+  }
+
+  // An instructor edit and admin approval must not overwrite each other.
+  private async savePath(path: LearningPath, data: Prisma.LearningPathUpdateInput) {
+    const { id, status, updatedAt } = path;
+    try {
+      return await this.prisma.learningPath.update({
+        where: { id, status, updatedAt },
+        data,
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+        throw new ConflictException('Learning path changed. Reload before continuing.');
+      }
+      throw error;
+    }
+  }
+
   /**
    * Validates an ordered course list for a path:
    *  - all IDs exist and refer to ACTIVE courses
@@ -73,17 +115,21 @@ export class LearningPathsService {
    *  - any prerequisite of a path course that is ALSO in the path must sit
    *    at an earlier position (issue #23: prerequisite completion order)
    */
-  private async validateOrderedCourses(courseIds: string[]) {
+  private async validateOrderedCourses(courseIds: string[], creator: PathActor) {
     const uniqueIds = [...new Set(courseIds)];
 
     const courses = await this.prisma.course.findMany({
       where: { id: { in: uniqueIds } },
-      select: { id: true, title: true, status: true },
+      select: { id: true, title: true, status: true, instructor: { select: { id: true } } },
     });
 
     const missing = uniqueIds.filter((id) => !courses.some((c) => c.id === id));
     if (missing.length) {
       throw new NotFoundException(`Unknown course ID(s): ${missing.join(', ')}`);
+    }
+
+    if (creator.role !== UserRole.ADMIN && courses.some((c) => c.instructor.id !== creator.id)) {
+      throw new ForbiddenException('All courses must belong to the instructor who created the path');
     }
 
     const nonActive = courses.filter((c) => c.status !== 'ACTIVE');
@@ -120,7 +166,10 @@ export class LearningPathsService {
   // CREATE
   // ----------------------------------------------------------
 
-  async create(adminId: string, dto: CreatePathDto) {
+  async create(actor: PathActor, dto: CreatePathDto) {
+    if (actor.role !== UserRole.ADMIN && actor.role !== UserRole.INSTRUCTOR) {
+      throw new ForbiddenException('Only admins and instructors can create learning paths');
+    }
     const slug = this.normalise(dto.title);
 
     const conflict = await this.prisma.learningPath.findUnique({ where: { slug } });
@@ -132,7 +181,7 @@ export class LearningPathsService {
 
     let initialCourses: string[] = [];
     if (dto.courseIds?.length) {
-      initialCourses = await this.validateOrderedCourses(dto.courseIds);
+      initialCourses = await this.validateOrderedCourses(dto.courseIds, actor);
     }
 
     const path = await this.prisma.$transaction(async (tx) => {
@@ -142,7 +191,8 @@ export class LearningPathsService {
           slug,
           description: dto.description,
           thumbnailUrl: dto.thumbnailUrl,
-          createdById: adminId,
+          createdById: actor.id,
+          status: LearningPathStatus.DRAFT,
         },
       });
 
@@ -159,8 +209,8 @@ export class LearningPathsService {
       return created;
     });
 
-    this.logger.log(`Learning path created: "${path.title}" (${path.id}) by ${adminId}`);
-    return this.findOne(path.id);
+    this.logger.log(`Learning path created: "${path.title}" (${path.id}) by ${actor.id}`);
+    return this.findPathOrThrow(path.id);
   }
 
   // ----------------------------------------------------------
@@ -173,17 +223,20 @@ export class LearningPathsService {
    */
   async findAll(
     query: { page?: number; limit?: number; search?: string; status?: LearningPathStatus },
-    isAdmin: boolean,
+    actor: PathActor,
   ) {
     const page = query.page ?? 1;
     const limit = Math.min(Math.max(query.limit ?? 20, 1), 50);
     const skip = (page - 1) * limit;
 
     const where: Prisma.LearningPathWhereInput = {};
-    if (!isAdmin) {
+    if (actor.role === UserRole.ADMIN) {
+      if (query.status) where.status = query.status;
+    } else if (actor.role === UserRole.INSTRUCTOR && query.status === LearningPathStatus.DRAFT) {
+      where.status = LearningPathStatus.DRAFT;
+      where.createdById = actor.id;
+    } else {
       where.status = LearningPathStatus.PUBLISHED;
-    } else if (query.status) {
-      where.status = query.status;
     }
     if (query.search) {
       where.title = { contains: query.search, mode: 'insensitive' };
@@ -203,16 +256,27 @@ export class LearningPathsService {
     return { data, meta: { total, page, limit, totalPages: Math.ceil(total / limit) } };
   }
 
-  async findOne(id: string) {
-    return this.findPathOrThrow(id);
+  async findOne(id: string, actor: PathActor) {
+    const path = await this.findPathOrThrow(id);
+    if (
+      path.status !== LearningPathStatus.PUBLISHED &&
+      actor.role !== UserRole.ADMIN &&
+      !(actor.role === UserRole.INSTRUCTOR && path.createdById === actor.id)
+    ) {
+      throw new NotFoundException(`Learning path ${id} not found`);
+    }
+    return path;
   }
 
   // ----------------------------------------------------------
   // UPDATE
   // ----------------------------------------------------------
 
-  async update(id: string, dto: UpdatePathDto) {
-    const path = await this.findPathOrThrow(id);
+  async update(id: string, dto: UpdatePathDto, actor: PathActor) {
+    const path = await this.findPathForEdit(id, actor);
+    if (actor.role === UserRole.INSTRUCTOR && path.courses.length) {
+      await this.validateOrderedCourses(path.courses.map((pc) => pc.courseId), actor);
+    }
 
     let slug = path.slug;
     if (dto.title && dto.title.trim() !== path.title) {
@@ -227,13 +291,10 @@ export class LearningPathsService {
       }
     }
 
-    const updated = await this.prisma.learningPath.update({
-      where: { id },
-      data: {
-        ...(dto.title ? { title: dto.title.trim(), slug } : {}),
-        ...(dto.description !== undefined ? { description: dto.description } : {}),
-        ...(dto.thumbnailUrl !== undefined ? { thumbnailUrl: dto.thumbnailUrl } : {}),
-      },
+    const updated = await this.savePath(path, {
+      ...(dto.title ? { title: dto.title.trim(), slug } : {}),
+      ...(dto.description !== undefined ? { description: dto.description } : {}),
+      ...(dto.thumbnailUrl !== undefined ? { thumbnailUrl: dto.thumbnailUrl } : {}),
     });
 
     this.logger.log(`Learning path updated: ${updated.id}`);
@@ -244,34 +305,37 @@ export class LearningPathsService {
   // COURSE ORDERING — full replacement (curriculum builder)
   // ----------------------------------------------------------
 
-  async replaceCourses(pathId: string, courseIds: string[]) {
-    const path = await this.findPathOrThrow(pathId);
+  async replaceCourses(pathId: string, courseIds: string[], actor: PathActor) {
+    const path = await this.findPathForEdit(pathId, actor);
     if (path.status === LearningPathStatus.ARCHIVED) {
       throw new BadRequestException('Cannot modify an ARCHIVED learning path');
     }
-    if (path.status === LearningPathStatus.PUBLISHED && courseIds.length < 2) {
+    const uniqueIds = await this.validateOrderedCourses(courseIds, path.createdBy);
+    if (path.status === LearningPathStatus.PUBLISHED && uniqueIds.length < 2) {
       throw new BadRequestException('A published learning path needs at least 2 courses');
     }
 
-    const uniqueIds = await this.validateOrderedCourses(courseIds);
-
-    await this.prisma.$transaction(async (tx) => {
-      await tx.learningPathCourse.deleteMany({ where: { pathId } });
-      await tx.learningPathCourse.createMany({
-        data: uniqueIds.map((courseId, position) => ({ pathId, courseId, position })),
-      });
+    await this.savePath(path, {
+      updatedAt: new Date(),
+      courses: {
+        deleteMany: {},
+        createMany: { data: uniqueIds.map((courseId, position) => ({ courseId, position })) },
+      },
     });
 
     this.logger.log(`Learning path ${pathId} curriculum replaced (${uniqueIds.length} courses)`);
-    return this.findOne(pathId);
+    return this.findPathOrThrow(pathId);
   }
 
   // ----------------------------------------------------------
   // PUBLISHING STATUS
   // ----------------------------------------------------------
 
-  async publish(id: string) {
-    const path = await this.findPathOrThrow(id);
+  async publish(id: string, actor: PathActor) {
+    if (actor.role !== UserRole.ADMIN) {
+      throw new ForbiddenException('Only admins can publish learning paths');
+    }
+    const path = await this.findPathForEdit(id, actor);
     if (path.status === LearningPathStatus.PUBLISHED) {
       throw new BadRequestException('Learning path is already published');
     }
@@ -283,11 +347,11 @@ export class LearningPathsService {
 
     // Re-check the positional invariant against current prerequisites —
     // admins may have added new prerequisite edges after the last edit.
-    await this.validateOrderedCourses(path.courses.map((pc) => pc.courseId));
+    await this.validateOrderedCourses(path.courses.map((pc) => pc.courseId), path.createdBy);
 
-    const published = await this.prisma.learningPath.update({
-      where: { id },
-      data: { status: LearningPathStatus.PUBLISHED, publishedAt: new Date() },
+    const published = await this.savePath(path, {
+      status: LearningPathStatus.PUBLISHED,
+      publishedAt: new Date(),
     });
 
     this.logger.log(`Learning path published: ${id}`);

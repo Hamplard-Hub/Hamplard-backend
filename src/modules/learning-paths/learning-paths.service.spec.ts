@@ -1,6 +1,10 @@
 import { NotFoundException } from '@nestjs/common';
 import { LearningPathsService } from './learning-paths.service';
 
+jest.mock('../certificates/path-certificates.service', () => ({
+  PathCertificatesService: class {},
+}));
+
 describe('LearningPathsService student enrollment', () => {
   const prisma = {
     learningPath: { findUnique: jest.fn() },

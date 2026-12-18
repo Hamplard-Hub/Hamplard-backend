@@ -21,7 +21,7 @@ import { Roles, RolesGuard } from '../../common/guards/roles.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { PaginationQueryDto } from '../../common/dto/pagination.dto';
 import { PathCertificatesService } from '../certificates/path-certificates.service';
-import { LearningPathsService } from './learning-paths.service';
+import { LearningPathsService, PathActor } from './learning-paths.service';
 import { CreatePathDto } from './dto/create-path.dto';
 import { UpdatePathDto } from './dto/update-path.dto';
 import { SetPathCoursesDto } from './dto/set-courses.dto';
@@ -38,24 +38,25 @@ export class LearningPathsController {
   ) {}
 
   // ----------------------------------------------------------
-  // CREATE — admin only
+  // CREATE
   // ----------------------------------------------------------
 
   @Post()
-  @Roles(UserRole.ADMIN)
+  @Roles(UserRole.ADMIN, UserRole.INSTRUCTOR)
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({
     summary: 'Create a learning path',
     description:
-      'Admin groups related courses into an ordered learning path. ' +
+      'Instructors can draft paths using only their own ACTIVE courses. ' +
+      'An admin must approve the draft by publishing it. ' +
       'The unique slug is auto-derived from the title. Optionally accepts an ' +
       'initial ordered course list whose order must respect prerequisites.',
   })
   create(
-    @CurrentUser('id') adminId: string,
+    @CurrentUser() actor: PathActor,
     @Body() dto: CreatePathDto,
   ) {
-    return this.pathsService.create(adminId, dto);
+    return this.pathsService.create(actor, dto);
   }
 
   // ----------------------------------------------------------
@@ -67,11 +68,11 @@ export class LearningPathsController {
   @ApiOperation({
     summary: 'List learning paths',
     description:
-      'Paginated listing ordered newest first. Non-admin callers receive only ' +
-      'PUBLISHED paths; admins may filter by ?status=DRAFT|PUBLISHED|ARCHIVED.',
+      'Lists published paths by default. Instructors may request their own drafts ' +
+      'with ?status=DRAFT. Admins can list all paths and filter by status.',
   })
   findAll(
-    @CurrentUser('role') role: UserRole,
+    @CurrentUser() actor: PathActor,
     @Query() query: QueryPathsDto,
   ) {
     return this.pathsService.findAll(
@@ -81,7 +82,7 @@ export class LearningPathsController {
         search: query.search,
         status: query.status as LearningPathStatus | undefined,
       },
-      role === UserRole.ADMIN,
+      actor,
     );
   }
 
@@ -107,23 +108,23 @@ export class LearningPathsController {
   @Roles(UserRole.ADMIN, UserRole.INSTRUCTOR, UserRole.STUDENT)
   @ApiOperation({ summary: 'Get learning path detail with its ordered courses' })
   @ApiParam({ name: 'id', description: 'Learning path UUID' })
-  findOne(@Param('id') id: string) {
-    return this.pathsService.findOne(id);
+  findOne(@Param('id') id: string, @CurrentUser() actor: PathActor) {
+    return this.pathsService.findOne(id, actor);
   }
 
   // ----------------------------------------------------------
-  // UPDATE / DELETE — admin only
+  // UPDATE / DELETE
   // ----------------------------------------------------------
 
   @Patch(':id')
-  @Roles(UserRole.ADMIN)
+  @Roles(UserRole.ADMIN, UserRole.INSTRUCTOR)
   @ApiOperation({
     summary: 'Update title/description/cover of a learning path',
-    description: 'The slug is regenerated when the title changes.',
+    description: 'Instructors can edit only their own drafts. Title changes regenerate the slug.',
   })
   @ApiParam({ name: 'id', description: 'Learning path UUID' })
-  update(@Param('id') id: string, @Body() dto: UpdatePathDto) {
-    return this.pathsService.update(id, dto);
+  update(@Param('id') id: string, @Body() dto: UpdatePathDto, @CurrentUser() actor: PathActor) {
+    return this.pathsService.update(id, dto, actor);
   }
 
   @Delete(':id')
@@ -143,18 +144,23 @@ export class LearningPathsController {
   // ----------------------------------------------------------
 
   @Put(':id/courses')
-  @Roles(UserRole.ADMIN)
+  @Roles(UserRole.ADMIN, UserRole.INSTRUCTOR)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Replace the ordered course list of a learning path',
     description:
-      'Full replacement of the path curriculum. Array index defines course position. ' +
+      'Instructors can replace courses only on their own drafts using their own courses. ' +
+      'Array index defines course position. ' +
       'Validates that all courses are ACTIVE and that any prerequisite contained ' +
       'in the path appears earlier in the list. Returns 400 on violations.',
   })
   @ApiParam({ name: 'id', description: 'Learning path UUID' })
-  replaceCourses(@Param('id') id: string, @Body() dto: SetPathCoursesDto) {
-    return this.pathsService.replaceCourses(id, dto.courseIds);
+  replaceCourses(
+    @Param('id') id: string,
+    @Body() dto: SetPathCoursesDto,
+    @CurrentUser() actor: PathActor,
+  ) {
+    return this.pathsService.replaceCourses(id, dto.courseIds, actor);
   }
 
   // ----------------------------------------------------------
@@ -167,11 +173,12 @@ export class LearningPathsController {
   @ApiOperation({
     summary: 'Publish a learning path',
     description:
-      'Requires at least 2 courses and re-validates prerequisite ordering before publishing.',
+      'Admin approval requires at least two ACTIVE courses in prerequisite order. ' +
+      'Courses in instructor paths must still belong to the author.',
   })
   @ApiParam({ name: 'id', description: 'Learning path UUID' })
-  publish(@Param('id') id: string) {
-    return this.pathsService.publish(id);
+  publish(@Param('id') id: string, @CurrentUser() actor: PathActor) {
+    return this.pathsService.publish(id, actor);
   }
 
   @Post(':id/unpublish')
