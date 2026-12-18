@@ -207,6 +207,19 @@ export class LearningPathsService {
     return this.findPathOrThrow(id);
   }
 
+  /**
+   * Issue #440 — path detail as served by the public GET /learning-paths/:id.
+   * Non-admin and anonymous callers only see PUBLISHED paths; anything else is
+   * reported as not found so draft and archived paths are not disclosed.
+   */
+  async findOneForViewer(id: string, isAdmin: boolean) {
+    const path = await this.findPathOrThrow(id);
+    if (!isAdmin && path.status !== LearningPathStatus.PUBLISHED) {
+      throw new NotFoundException(`Learning path ${id} not found`);
+    }
+    return path;
+  }
+
   // ----------------------------------------------------------
   // UPDATE
   // ----------------------------------------------------------
