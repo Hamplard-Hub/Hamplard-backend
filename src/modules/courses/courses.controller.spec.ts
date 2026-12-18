@@ -28,6 +28,7 @@ describe('CoursesController (HTTP)', () => {
 
   const mockCoursesService = {
     findAll: jest.fn(),
+    setPlatformFee: jest.fn(),
   };
 
   beforeAll(async () => {
@@ -133,6 +134,67 @@ describe('CoursesController (HTTP)', () => {
 
       expect(res.status).toBe(403);
       expect(mockCoursesService.findAll).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('PATCH /courses/:id/platform-fee (issue #476)', () => {
+    beforeEach(() => {
+      mockCoursesService.setPlatformFee.mockResolvedValue({
+        id: 'COURSE-1',
+        platformFeePercent: 15,
+        previousPlatformFeePercent: 20,
+      });
+    });
+
+    it('lets an admin set the fee and passes the admin id for the audit log', async () => {
+      const res = await request(app.getHttpServer())
+        .patch('/courses/COURSE-1/platform-fee')
+        .set('x-test-role', UserRole.ADMIN)
+        .send({ platformFeePercent: 15 });
+
+      expect(res.status).toBe(200);
+      expect(mockCoursesService.setPlatformFee).toHaveBeenCalledWith(
+        'COURSE-1',
+        15,
+        'ADMIN-id',
+        expect.any(String),
+      );
+      expect(res.body).toEqual({ id: 'COURSE-1', platformFeePercent: 15, previousPlatformFeePercent: 20 });
+    });
+
+    it.each([0, 100])('accepts the boundary value %s', async (platformFeePercent) => {
+      const res = await request(app.getHttpServer())
+        .patch('/courses/COURSE-1/platform-fee')
+        .set('x-test-role', UserRole.ADMIN)
+        .send({ platformFeePercent });
+
+      expect(res.status).toBe(200);
+    });
+
+    it.each([
+      [{ platformFeePercent: -1 }],
+      [{ platformFeePercent: 101 }],
+      [{ platformFeePercent: 12.5 }],
+      [{ platformFeePercent: 'abc' }],
+      [{}],
+    ])('rejects an invalid body %j with 400', async (body) => {
+      const res = await request(app.getHttpServer())
+        .patch('/courses/COURSE-1/platform-fee')
+        .set('x-test-role', UserRole.ADMIN)
+        .send(body);
+
+      expect(res.status).toBe(400);
+      expect(mockCoursesService.setPlatformFee).not.toHaveBeenCalled();
+    });
+
+    it.each([UserRole.INSTRUCTOR, UserRole.STUDENT])('forbids %s callers', async (role) => {
+      const res = await request(app.getHttpServer())
+        .patch('/courses/COURSE-1/platform-fee')
+        .set('x-test-role', role)
+        .send({ platformFeePercent: 15 });
+
+      expect(res.status).toBe(403);
+      expect(mockCoursesService.setPlatformFee).not.toHaveBeenCalled();
     });
   });
 });
