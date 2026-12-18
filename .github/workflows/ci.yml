@@ -55,6 +55,9 @@ jobs:
       - name: Apply all migrations to an empty database (#466)
         run: npx prisma migrate deploy
 
+      - name: Typecheck, including spec files (#465)
+        run: npx tsc --noEmit -p tsconfig.json
+
       - name: Build
         run: npm run build
 
