@@ -33,6 +33,9 @@ jobs:
       - name: Validate Prisma schema
         run: npx prisma validate
 
+      - name: Check migration folder timestamps are unique (#467)
+        run: node scripts/check-migration-timestamps.js
+
       - name: Build
         run: npm run build
 
