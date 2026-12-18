@@ -306,7 +306,7 @@ aws s3 presign s3://your-bucket/kyc/file.pdf --expires-in 3600
 ## Resources
 
 - [Storage Implementation README](../src/modules/uploads/storage/README.md)
-- [Migration Guide](../STORAGE_MIGRATION.md)
+- [Migration Guide](features/storage-migration.md)
 - [AWS S3 Documentation](https://docs.aws.amazon.com/s3/)
 - [MinIO Documentation](https://min.io/docs/)
 - [DigitalOcean Spaces](https://docs.digitalocean.com/products/spaces/)
