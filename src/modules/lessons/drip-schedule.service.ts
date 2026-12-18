@@ -3,7 +3,7 @@ import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { CronMonitorService } from '../cron-monitor/cron-monitor.service';
-import { QueueService } from '../queue/queue.service';
+import { QueueService } from '../../common/queue/queue.service';
 import { NotificationType, UserRole } from '@prisma/client';
 import { ConfigureCourseDripDto } from './dto/configure-course-drip.dto';
 import { ConfigureLessonDripDto } from './dto/configure-lesson-drip.dto';
@@ -208,7 +208,7 @@ export class DripScheduleService {
    */
   private async enqueueDripResync(courseId: string) {
     if (this.queueService) {
-      await this.queueService.addJob(DRIP_RESYNC_JOB, { courseId });
+      await this.queueService.enqueueDripResync(courseId);
       return;
     }
 
@@ -339,11 +339,18 @@ export class DripScheduleService {
 
   /**
    * Validates if a student has access to a lesson based on drip schedule and preview status.
+   *
+   * The course owner (its instructor) and admins bypass the enrollment and drip
+   * checks: instructors are never enrolled in their own courses and admins must
+   * be able to review any lesson, including on a PENDING course (#263).
    */
-  async validateLessonAccess(studentId: string, lessonId: string) {
+  async validateLessonAccess(
+    user: { id: string; stellarAddress?: string | null; role?: string },
+    lessonId: string,
+  ) {
     const lesson = await this.prisma.lesson.findUnique({
       where: { id: lessonId },
-      include: { module: { include: { course: true } } },
+      include: { module: { include: { course: { include: { instructor: true } } } } },
     });
 
     if (!lesson) throw new NotFoundException(`Lesson ${lessonId} not found`);
@@ -352,9 +359,25 @@ export class DripScheduleService {
       return { allowed: true, reason: 'free_preview' };
     }
 
+    // Admins may open any lesson (e.g. reviewing a PENDING course) without enrolling.
+    if (user.role === UserRole.ADMIN) {
+      return { allowed: true, reason: 'admin' };
+    }
+
+    // The course owner is its instructor; they are not enrolled in their own course
+    // but must still be able to open its non-free lessons.
+    const course = lesson.module.course;
+    const isOwner =
+      (!!user.stellarAddress && course.instructorAddress === user.stellarAddress) ||
+      (!!user.id && (course.instructorAddress === user.id || course.instructor?.id === user.id));
+
+    if (isOwner) {
+      return { allowed: true, reason: 'owner' };
+    }
+
     const courseId = lesson.module.courseId;
     const enrollment = await this.prisma.enrollment.findUnique({
-      where: { studentId_courseId: { studentId, courseId } },
+      where: { studentId_courseId: { studentId: user.id, courseId } },
       include: {
         dripUnlocks: { where: { lessonId } },
       },
