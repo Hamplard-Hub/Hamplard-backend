@@ -9,6 +9,7 @@ import { ModuleRef } from '@nestjs/core';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { CertificatesService } from '../certificates/certificates.service';
 import { CreateExamDto } from './dto/create-exam.dto';
+import { UpdateExamDto } from './dto/update-exam.dto';
 import { SubmitExamDto } from './dto/submit-exam.dto';
 import { EnrollmentStatus, Prisma, UserRole } from '@prisma/client';
 
@@ -70,6 +71,74 @@ export class ExamsService {
         passingScore: dto.passingScore ?? 70,
         cooldownHours: dto.cooldownHours ?? 24,
         questions: dto.questions as any,
+      },
+    });
+  }
+
+  /**
+   * Update an existing exam (course owner or admin).
+   * When student attempts already exist, increments the exam version so prior
+   * attempt history stays tied to the version the student took (#487).
+   */
+  async updateExam(
+    examId: string,
+    dto: UpdateExamDto,
+    userId: string,
+    userRole?: UserRole,
+    stellarAddress?: string | null,
+  ) {
+    const exam = await this.prisma.exam.findUnique({
+      where: { id: examId },
+      include: {
+        course: { include: { instructor: true } },
+      },
+    });
+
+    if (!exam) {
+      throw new NotFoundException('Exam not found');
+    }
+
+    const isAdmin = userRole === UserRole.ADMIN;
+    const isOwner =
+      exam.course?.instructor?.id === userId ||
+      exam.course?.instructorAddress === userId ||
+      (!!stellarAddress && exam.course?.instructorAddress === stellarAddress);
+
+    if (!isAdmin && !isOwner) {
+      throw new ForbiddenException('Only the course instructor or an admin can update this exam');
+    }
+
+    const hasChanges =
+      dto.title !== undefined ||
+      dto.description !== undefined ||
+      dto.passingScore !== undefined ||
+      dto.cooldownHours !== undefined ||
+      dto.questions !== undefined;
+
+    if (!hasChanges) {
+      throw new BadRequestException('Provide at least one exam field to update');
+    }
+
+    if (dto.questions !== undefined && dto.questions.length === 0) {
+      throw new BadRequestException('Exam must contain at least one question');
+    }
+
+    const existingAttempt = await this.prisma.examAttempt.findFirst({
+      where: { examId },
+      select: { id: true },
+    });
+
+    const nextVersion = existingAttempt ? (exam.version ?? 1) + 1 : (exam.version ?? 1);
+
+    return this.prisma.exam.update({
+      where: { id: examId },
+      data: {
+        ...(dto.title !== undefined && { title: dto.title }),
+        ...(dto.description !== undefined && { description: dto.description }),
+        ...(dto.passingScore !== undefined && { passingScore: dto.passingScore }),
+        ...(dto.cooldownHours !== undefined && { cooldownHours: dto.cooldownHours }),
+        ...(dto.questions !== undefined && { questions: dto.questions as any }),
+        version: nextVersion,
       },
     });
   }
@@ -286,6 +355,7 @@ export class ExamsService {
       data: {
         examId,
         studentId,
+        examVersion: exam.version ?? 1,
         score: scorePercentage,
         passed,
         answers: dto.answers as any,

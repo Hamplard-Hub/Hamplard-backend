@@ -1,9 +1,10 @@
 // reviews.controller.ts
 import { Controller, Get, Post, Patch, Delete, Body, Param, Query, UseGuards, HttpCode, HttpStatus } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiBearerAuth, ApiQuery } from '@nestjs/swagger';
+import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { ReviewsService } from './reviews.service';
 import { CreateReviewDto } from './dto/create-review.dto';
 import { UpdateReviewDto } from './dto/update-review.dto';
+import { ReplyReviewDto } from './dto/reply-review.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../../common/guards/roles.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -60,6 +61,34 @@ export class ReviewsController {
     @CurrentUser('id') studentId: string,
   ) {
     return this.reviewsService.deleteMyReview(studentId, courseId);
+  }
+
+  @Post(':courseId/reviews/:reviewId/reply')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @HttpCode(HttpStatus.CREATED)
+  @ApiOperation({ summary: 'Course owner: add a public reply to a course review' })
+  addReply(
+    @Param('courseId') courseId: string,
+    @Param('reviewId') reviewId: string,
+    @CurrentUser() user: { id: string; stellarAddress?: string | null },
+    @Body() dto: ReplyReviewDto,
+  ) {
+    return this.reviewsService.addReply(courseId, reviewId, user, dto);
+  }
+
+  @Patch(':courseId/reviews/:reviewId/reply')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Course owner: edit the public reply on a course review' })
+  updateReply(
+    @Param('courseId') courseId: string,
+    @Param('reviewId') reviewId: string,
+    @CurrentUser() user: { id: string; stellarAddress?: string | null },
+    @Body() dto: ReplyReviewDto,
+  ) {
+    return this.reviewsService.updateReply(courseId, reviewId, user, dto);
   }
 
   @Delete(':courseId/reviews/:reviewId')

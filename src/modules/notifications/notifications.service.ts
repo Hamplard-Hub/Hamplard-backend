@@ -678,6 +678,7 @@ export class NotificationsService {
       KYC_REJECTED: '❌',
       PAYOUT_PROCESSED: '💸',
       PAYOUT_SCHEDULED: '📅',
+      REVIEW_REPLY: '💬',
     };
 
     await this.transporter.sendMail({

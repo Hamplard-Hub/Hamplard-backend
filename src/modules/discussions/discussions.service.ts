@@ -3,6 +3,8 @@ import { UserRole } from '@prisma/client';
 import { QuestionsService } from '../lessons/questions.service';
 import { CreateQuestionDto } from './dto/create-question.dto';
 import { CreateAnswerDto } from './dto/create-answer.dto';
+import { UpdateQuestionDto } from '../lessons/dto/update-question.dto';
+import { UpdateAnswerDto } from '../lessons/dto/update-answer.dto';
 
 /**
  * @deprecated Lesson Q&A is implemented by QuestionsService. This service only
@@ -23,14 +25,24 @@ export class DiscussionsService {
     return this.questionsService.createQuestion(lessonId, userId, role, dto);
   }
 
-  /** @deprecated Use QuestionsService.listQuestions. */
+  /** @deprecated Use QuestionsService.getQuestionsByLesson. */
   listThreads(lessonId: string, page = 1, limit = 20) {
-    return this.questionsService.listQuestions(lessonId, page, limit);
+    return this.questionsService.getQuestionsByLesson(lessonId, page, limit);
   }
 
-  /** @deprecated Use QuestionsService.getQuestion. */
-  getThread(questionId: string, page = 1, limit = 20) {
-    return this.questionsService.getQuestion(questionId, page, limit);
+  /** @deprecated Use QuestionsService.getQuestionThread. */
+  getThread(questionId: string) {
+    return this.questionsService.getQuestionThread(questionId);
+  }
+
+  /** @deprecated Use QuestionsService.updateQuestion. */
+  updateQuestion(questionId: string, userId: string, dto: UpdateQuestionDto) {
+    return this.questionsService.updateQuestion(questionId, userId, dto);
+  }
+
+  /** @deprecated Use QuestionsService.deleteQuestion. */
+  deleteQuestion(questionId: string, userId: string, role?: UserRole) {
+    return this.questionsService.deleteQuestion(questionId, userId, role);
   }
 
   /** @deprecated Use QuestionsService.createAnswer. */
@@ -41,6 +53,16 @@ export class DiscussionsService {
     dto: CreateAnswerDto,
   ) {
     return this.questionsService.createAnswer(questionId, userId, role, dto);
+  }
+
+  /** @deprecated Use QuestionsService.updateAnswer. */
+  updateAnswer(answerId: string, userId: string, dto: UpdateAnswerDto) {
+    return this.questionsService.updateAnswer(answerId, userId, dto);
+  }
+
+  /** @deprecated Use QuestionsService.deleteAnswer. */
+  deleteAnswer(answerId: string, userId: string, role?: UserRole) {
+    return this.questionsService.deleteAnswer(answerId, userId, role);
   }
 
   /** @deprecated Use QuestionsService.markBestAnswer. */

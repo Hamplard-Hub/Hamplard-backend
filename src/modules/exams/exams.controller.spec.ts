@@ -20,6 +20,7 @@ describe('ExamsController', () => {
 
   const mockExamsService = {
     createOrUpdateExam: jest.fn(),
+    updateExam: jest.fn(),
     getExamByCourse: jest.fn(),
     checkEligibility: jest.fn(),
     submitExam: jest.fn(),
@@ -65,6 +66,34 @@ describe('ExamsController', () => {
     it('has RolesGuard and Roles decorator requiring INSTRUCTOR or ADMIN', () => {
       const reflector = new Reflector();
       const roles = reflector.get<string[]>('roles', controller.createOrUpdateExam);
+      expect(roles).toEqual([UserRole.INSTRUCTOR, UserRole.ADMIN]);
+    });
+  });
+
+  describe('updateExam', () => {
+    it('calls service.updateExam with id, dto, user id, role, and stellarAddress', async () => {
+      const dto = { title: 'Updated Exam', passingScore: 80 };
+      mockExamsService.updateExam.mockResolvedValue({ id: 'exam-1', ...dto, version: 2 });
+
+      const result = await controller.updateExam('exam-1', dto as any, {
+        id: 'instructor-1',
+        stellarAddress: 'GINSTR',
+        role: UserRole.INSTRUCTOR,
+      });
+
+      expect(mockExamsService.updateExam).toHaveBeenCalledWith(
+        'exam-1',
+        dto,
+        'instructor-1',
+        UserRole.INSTRUCTOR,
+        'GINSTR',
+      );
+      expect(result.version).toBe(2);
+    });
+
+    it('has RolesGuard and Roles decorator requiring INSTRUCTOR or ADMIN', () => {
+      const reflector = new Reflector();
+      const roles = reflector.get<string[]>('roles', controller.updateExam);
       expect(roles).toEqual([UserRole.INSTRUCTOR, UserRole.ADMIN]);
     });
   });

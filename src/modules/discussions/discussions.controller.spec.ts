@@ -15,6 +15,8 @@ describe('DiscussionsController pagination (Issue #147)', () => {
       findCommentsForDiscussion: jest.fn(),
       findFlaggedComments: jest.fn(),
       createComment: jest.fn(),
+      updateComment: jest.fn(),
+      deleteComment: jest.fn(),
       findCommentById: jest.fn(),
       getModerationSummary: jest.fn(),
       moderateComment: jest.fn(),
@@ -125,6 +127,39 @@ describe('DiscussionsController pagination (Issue #147)', () => {
       const errors = await validate(dto);
       expect(errors.length).toBeGreaterThan(0);
       expect(errors[0].property).toBe('limit');
+    });
+  });
+
+  describe('updateComment & deleteComment (Issue #488)', () => {
+    it('delegates updateComment to CommentModerationService', async () => {
+      const edited = { id: 'c1', content: 'Updated', editedAt: new Date() };
+      (commentModerationService.updateComment as jest.Mock).mockResolvedValue(edited);
+
+      const result = await controller.updateComment('c1', 'user-1', 'STUDENT' as any, {
+        content: 'Updated',
+      });
+
+      expect(commentModerationService.updateComment).toHaveBeenCalledWith(
+        'c1',
+        'user-1',
+        { content: 'Updated' },
+        'STUDENT',
+      );
+      expect(result).toEqual(edited);
+    });
+
+    it('delegates deleteComment to CommentModerationService', async () => {
+      const deleted = { message: 'Comment deleted', id: 'c1', deletedAt: new Date() };
+      (commentModerationService.deleteComment as jest.Mock).mockResolvedValue(deleted);
+
+      const result = await controller.deleteComment('c1', 'user-1', 'STUDENT' as any);
+
+      expect(commentModerationService.deleteComment).toHaveBeenCalledWith(
+        'c1',
+        'user-1',
+        'STUDENT',
+      );
+      expect(result).toEqual(deleted);
     });
   });
 });

@@ -3,6 +3,7 @@ import {
   Get,
   Post,
   Patch,
+  Delete,
   Body,
   Param,
   UseGuards,
@@ -13,6 +14,7 @@ import {
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { CommentModerationService } from './comment-moderation.service';
 import { CreateCommentDto } from './dto/create-comment.dto';
+import { UpdateCommentDto } from './dto/update-comment.dto';
 import { CommentQueryDto } from './dto/comment-query.dto';
 import { ReviewCommentDto } from './dto/review-comment.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
@@ -41,6 +43,33 @@ export class DiscussionsController {
     @Body() dto: CreateCommentDto,
   ) {
     return this.commentModerationService.createComment(userId, dto, role);
+  }
+
+  @Patch('comments/:id')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Edit your own discussion comment (preserves moderation state)' })
+  updateComment(
+    @Param('id') id: string,
+    @CurrentUser('id') userId: string,
+    @CurrentUser('role') role: UserRole,
+    @Body() dto: UpdateCommentDto,
+  ) {
+    return this.commentModerationService.updateComment(id, userId, dto, role);
+  }
+
+  @Delete('comments/:id')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Soft-delete your own discussion comment (or as admin)' })
+  deleteComment(
+    @Param('id') id: string,
+    @CurrentUser('id') userId: string,
+    @CurrentUser('role') role: UserRole,
+  ) {
+    return this.commentModerationService.deleteComment(id, userId, role);
   }
 
   @Get('comments/discussion/:discussionId')
