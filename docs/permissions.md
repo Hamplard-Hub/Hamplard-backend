@@ -114,6 +114,7 @@ listed.
 | `GET /payouts/schedule`, `PUT /payouts/schedule` | — | — | ✓* | — | — | Instructor's own payout schedule |
 | `POST /kyc/submit`, `GET /kyc/my`, `GET /kyc/my/status` | — | — | ✓* | — | — | Instructor's own KYC submissions |
 | `GET /reports/engagement` | — | — | ✓* | — | ✓ | Instructor report is scoped to own courses; admin may query across courses |
+| `POST /learning-paths`, `PATCH /learning-paths/:id`, `PUT /learning-paths/:id/courses` | — | — | ✓* | — | ✓ | Instructors can create and edit their own drafts using only their own ACTIVE courses. Admins can create paths across instructors. |
 
 ## Administrator-only endpoints
 
@@ -132,7 +133,7 @@ listed.
 | `GET /events`, `GET /events/dead-lettered`, `POST /events/:id/retry`, `GET /cron-monitor/runs`, `GET /cron-monitor/stats`, `GET /cron-monitor/stale`, `POST /cron-monitor/stale/mark-failed`, `GET /cron-monitor/runs/:id` | — | — | — | — | ✓ | Admin role required |
 | `POST /feature-flags`, `GET /feature-flags`, `GET /feature-flags/:key`, `PATCH /feature-flags/:key`, `DELETE /feature-flags/:key`, `POST /feature-flags/:key/enable`, `POST /feature-flags/:key/disable`, `POST /gamification/leaderboard/recalculate` | — | — | — | — | ✓ | Admin role required |
 | `GET /kyc`, `GET /kyc/:id`, `POST /kyc/:id/review`, `POST /kyc/:id/revoke` | — | — | — | — | ✓ | Admin role required |
-| `POST /learning-paths`, `PATCH /learning-paths/:id`, `DELETE /learning-paths/:id`, `PUT /learning-paths/:id/courses`, `POST /learning-paths/:id/publish`, `POST /learning-paths/:id/unpublish` | — | — | — | — | ✓ | Admin role required |
+| `DELETE /learning-paths/:id`, `POST /learning-paths/:id/publish`, `POST /learning-paths/:id/unpublish` | — | — | — | — | ✓ | Publishing approves the draft after rechecking ownership, ACTIVE status and prerequisite order. Unpublish to allow further instructor edits. |
 | `GET /notifications/sms/:id/status`, `POST /notifications/sms/send`, `POST /privacy/data-exports/cleanup` | — | — | — | — | ✓ | Admin role required; SMS callbacks are separately signature-verified |
 | `POST /payouts`, `PATCH /payouts/:id/status`, `GET /payouts/instructor/:instructorId/schedule` | — | — | — | — | ✓ | Admin role required |
 | `GET /referrals/rules`, `PATCH /referrals/rules`, `GET /reports/admin`, `GET /reports/admin/top-targets`, `GET /reports/admin/target/:targetType/:targetId/count`, `GET /reports/admin/:id`, `PATCH /reports/admin/:id/status` | — | — | — | — | ✓ | Admin role required |
@@ -146,7 +147,7 @@ listed.
 
 | Endpoint(s) | Anonymous | Student | Instructor-owner | Instructor-other | Admin | Ownership / condition |
 |---|---:|---:|---:|---:|---:|---|
-| `GET /learning-paths`, `GET /learning-paths/my`, `GET /learning-paths/:id`, `POST /learning-paths/:id/enroll`, `GET /learning-paths/:id/progress`, `GET /learning-paths/:id/certificate/download` | — | ✓* | ✓* | ✓* | ✓* | Progress and enrollment details are user-scoped |
+| `GET /learning-paths`, `GET /learning-paths/my`, `GET /learning-paths/:id`, `POST /learning-paths/:id/enroll`, `GET /learning-paths/:id/progress`, `GET /learning-paths/:id/certificate/download` | — | ✓* | ✓* | ✓* | ✓* | Instructors can list their drafts with `?status=DRAFT`. Only the author and admins can view draft details. Progress and enrollment details are user-scoped. |
 | `GET /tags`, `GET /tags/course/:courseId`, `GET /tags/:id` | — | ✓ | ✓ | ✓ | ✓ | JWT and RolesGuard require one of the three defined roles |
 
 ## Role and ownership source
