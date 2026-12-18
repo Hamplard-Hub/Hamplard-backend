@@ -2,6 +2,7 @@ import {
   Controller,
   Get,
   Post,
+  Patch,
   Delete,
   Body,
   Param,
@@ -12,6 +13,7 @@ import {
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { ExamsService, ExamViewer } from './exams.service';
 import { CreateExamDto } from './dto/create-exam.dto';
+import { UpdateExamDto } from './dto/update-exam.dto';
 import { SubmitExamDto } from './dto/submit-exam.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../../common/guards/roles.guard';
@@ -33,6 +35,20 @@ export class ExamsController {
     @Body() dto: CreateExamDto,
   ) {
     return this.examsService.createOrUpdateExam(userId, dto);
+  }
+
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.INSTRUCTOR, UserRole.ADMIN)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Update an exam (course owner or admin; versioned when attempts exist)' })
+  @Patch(':id')
+  @HttpCode(HttpStatus.OK)
+  async updateExam(
+    @Param('id') id: string,
+    @Body() dto: UpdateExamDto,
+    @CurrentUser() user: { id: string; stellarAddress?: string | null; role: UserRole },
+  ) {
+    return this.examsService.updateExam(id, dto, user.id, user.role, user.stellarAddress);
   }
 
   @UseGuards(JwtAuthGuard)

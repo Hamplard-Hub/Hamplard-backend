@@ -3,6 +3,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { ReviewsService } from './reviews.service';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { EnrollmentsService } from '../enrollments/enrollments.service';
+import { NotificationsService } from '../notifications/notifications.service';
 
 describe('ReviewsService (Issue #173) — edit/delete/admin', () => {
   let service: ReviewsService;
@@ -98,5 +99,155 @@ describe('ReviewsService (Issue #173) — edit/delete/admin', () => {
     mockPrisma.courseReview.findUnique.mockResolvedValue(null);
 
     await expect(service.adminDeleteReview('nonexistent')).rejects.toThrow(NotFoundException);
+  });
+});
+
+describe('ReviewsService (Issue #485) — instructor replies', () => {
+  let service: ReviewsService;
+
+  const mockPrisma: any = {
+    course: { findUnique: jest.fn(), update: jest.fn() },
+    courseReview: {
+      findUnique: jest.fn(),
+      update: jest.fn(),
+      findMany: jest.fn(),
+      count: jest.fn(),
+    },
+    $transaction: jest.fn((ops: any[]) => Promise.all(ops)),
+  };
+
+  const mockEnrollments: any = { isEnrolled: jest.fn() };
+  const mockNotifications: any = { notifyUser: jest.fn().mockResolvedValue({}) };
+
+  const reviewWithCourse = {
+    id: 'rev1',
+    courseId: 'course1',
+    studentId: 'student1',
+    rating: 5,
+    comment: 'Loved it!',
+    instructorReply: null,
+    repliedAt: null,
+    replyUpdatedAt: null,
+    course: {
+      id: 'course1',
+      title: 'Pattern Drafting 101',
+      instructorAddress: 'GINSTRUCTOR',
+      instructor: { id: 'inst1' },
+    },
+  };
+
+  beforeEach(async () => {
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        ReviewsService,
+        { provide: PrismaService, useValue: mockPrisma },
+        { provide: EnrollmentsService, useValue: mockEnrollments },
+        { provide: NotificationsService, useValue: mockNotifications },
+      ],
+    }).compile();
+
+    service = module.get<ReviewsService>(ReviewsService);
+    jest.clearAllMocks();
+  });
+
+  it('allows the course owner to add a reply and notifies the student', async () => {
+    mockPrisma.courseReview.findUnique.mockResolvedValue(reviewWithCourse);
+    mockPrisma.courseReview.update.mockImplementation(async ({ data }: any) => ({
+      ...reviewWithCourse,
+      ...data,
+      student: { id: 'student1', name: 'Ada', avatarUrl: null },
+    }));
+
+    const result = await service.addReply(
+      'course1',
+      'rev1',
+      { id: 'inst1', stellarAddress: 'GINSTRUCTOR' },
+      { reply: 'Thank you so much!' },
+    );
+
+    expect(result.instructorReply).toBe('Thank you so much!');
+    expect(result.repliedAt).toBeInstanceOf(Date);
+    expect(mockNotifications.notifyUser).toHaveBeenCalledWith(
+      'student1',
+      'REVIEW_REPLY',
+      'Instructor replied to your review',
+      'The instructor of "Pattern Drafting 101" replied to your review.',
+      { courseId: 'course1', reviewId: 'rev1' },
+    );
+  });
+
+  it('rejects adding a second reply with ConflictException', async () => {
+    mockPrisma.courseReview.findUnique.mockResolvedValue({
+      ...reviewWithCourse,
+      instructorReply: 'Already replied',
+    });
+
+    await expect(
+      service.addReply('course1', 'rev1', { id: 'inst1' }, { reply: 'Another reply' }),
+    ).rejects.toThrow('A reply already exists for this review');
+    expect(mockPrisma.courseReview.update).not.toHaveBeenCalled();
+  });
+
+  it('allows the course owner to edit an existing reply', async () => {
+    mockPrisma.courseReview.findUnique.mockResolvedValue({
+      ...reviewWithCourse,
+      instructorReply: 'Initial reply',
+      repliedAt: new Date('2026-01-01T00:00:00Z'),
+    });
+    mockPrisma.courseReview.update.mockImplementation(async ({ data }: any) => ({
+      ...reviewWithCourse,
+      instructorReply: data.instructorReply,
+      replyUpdatedAt: data.replyUpdatedAt,
+    }));
+
+    const result = await service.updateReply(
+      'course1',
+      'rev1',
+      { id: 'inst1' },
+      { reply: 'Updated reply' },
+    );
+
+    expect(result.instructorReply).toBe('Updated reply');
+    expect(result.replyUpdatedAt).toBeInstanceOf(Date);
+  });
+
+  it('rejects non-owners with ForbiddenException', async () => {
+    mockPrisma.courseReview.findUnique.mockResolvedValue(reviewWithCourse);
+
+    await expect(
+      service.addReply('course1', 'rev1', { id: 'other-user' }, { reply: 'Unauthorized' }),
+    ).rejects.toThrow(ForbiddenException);
+
+    await expect(
+      service.updateReply('course1', 'rev1', { id: 'other-user' }, { reply: 'Unauthorized' }),
+    ).rejects.toThrow(ForbiddenException);
+  });
+
+  it('throws NotFoundException when review belongs to a different course or does not exist', async () => {
+    mockPrisma.courseReview.findUnique.mockResolvedValue(reviewWithCourse);
+
+    await expect(
+      service.addReply('other-course', 'rev1', { id: 'inst1' }, { reply: 'Hello' }),
+    ).rejects.toThrow(NotFoundException);
+
+    mockPrisma.courseReview.findUnique.mockResolvedValue(null);
+    await expect(
+      service.updateReply('course1', 'missing', { id: 'inst1' }, { reply: 'Hello' }),
+    ).rejects.toThrow(NotFoundException);
+  });
+
+  it('returns instructorReply in findForCourse results', async () => {
+    const repliedReview = {
+      ...reviewWithCourse,
+      instructorReply: 'Thanks!',
+      repliedAt: new Date(),
+      replyUpdatedAt: new Date(),
+      student: { id: 'student1', name: 'Ada', avatarUrl: null },
+    };
+    mockPrisma.courseReview.findMany.mockResolvedValue([repliedReview]);
+    mockPrisma.courseReview.count.mockResolvedValue(1);
+
+    const res = await service.findForCourse('course1', 1, 20);
+    expect(res.data[0].instructorReply).toBe('Thanks!');
   });
 });

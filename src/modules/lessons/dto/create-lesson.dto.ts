@@ -1,4 +1,4 @@
-import { IsString, IsNotEmpty, IsOptional, IsInt, Min, IsBoolean, IsEnum, IsUrl } from 'class-validator';
+import { IsString, IsNotEmpty, IsOptional, IsInt, Min, Max, IsBoolean, IsEnum, IsUrl, ValidateIf } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { LessonType } from '@prisma/client';
 import { getUrlValidationOptions } from '../../../common/validators/url-validation';
@@ -48,6 +48,41 @@ export class CreateLessonDto {
   @IsInt()
   @Min(1)
   quizDurationMinutes?: number;
+
+  @ApiPropertyOptional({
+    description: 'Quiz pass threshold percentage (0–100)',
+    default: 70,
+    minimum: 0,
+    maximum: 100,
+    example: 70,
+  })
+  @ValidateIf((_, value) => value !== undefined)
+  @IsInt()
+  @Min(0)
+  @Max(100)
+  passThreshold?: number;
+
+  @ApiPropertyOptional({
+    description: 'Maximum allowed quiz attempts (null for unlimited)',
+    nullable: true,
+    minimum: 1,
+    example: 3,
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  maxAttempts?: number | null;
+
+  @ApiPropertyOptional({
+    description: 'Cooldown in minutes between quiz attempts (0 for none)',
+    default: 0,
+    minimum: 0,
+    example: 30,
+  })
+  @ValidateIf((_, value) => value !== undefined)
+  @IsInt()
+  @Min(0)
+  attemptCooldownMinutes?: number;
 
   @ApiPropertyOptional({ description: 'URL of the lesson thumbnail' })
   @IsOptional()

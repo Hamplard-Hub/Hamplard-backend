@@ -104,6 +104,9 @@ export class LessonsService {
       videoUrl?: string;
       videoDuration?: number;
       quizDurationMinutes?: number;
+      passThreshold?: number;
+      maxAttempts?: number | null;
+      attemptCooldownMinutes?: number;
       thumbnailUrl?: string;
       content?: string;
       resourceUrl?: string;
@@ -123,6 +126,11 @@ export class LessonsService {
         videoUrl:      data.videoUrl,
         videoDuration: data.videoDuration,
         quizDurationMinutes: data.quizDurationMinutes,
+        ...(data.passThreshold !== undefined ? { passThreshold: data.passThreshold } : {}),
+        ...(data.maxAttempts !== undefined ? { maxAttempts: data.maxAttempts } : {}),
+        ...(data.attemptCooldownMinutes !== undefined
+          ? { attemptCooldownMinutes: data.attemptCooldownMinutes }
+          : {}),
         thumbnailUrl:  data.thumbnailUrl,
         content:       data.content,
         resourceUrl:   data.resourceUrl,
@@ -212,6 +220,9 @@ export class LessonsService {
       videoUrl?: string;
       videoDuration?: number;
       quizDurationMinutes?: number;
+      passThreshold?: number;
+      maxAttempts?: number | null;
+      attemptCooldownMinutes?: number;
       thumbnailUrl?: string;
       content?: string;
       resourceUrl?: string;
@@ -224,6 +235,7 @@ export class LessonsService {
 
     const fields = [
       'title', 'description', 'type', 'videoUrl', 'videoDuration', 'quizDurationMinutes',
+      'passThreshold', 'maxAttempts', 'attemptCooldownMinutes',
       'thumbnailUrl', 'content', 'resourceUrl', 'position', 'isFree',
     ] as const;
     const updateData: Record<string, unknown> = {};

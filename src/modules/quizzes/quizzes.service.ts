@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { CreateQuestionDto, UpdateQuestionDto, ReorderQuestionsDto } from './dto/create-question.dto';
+import { UpdateQuizPolicyDto } from './dto/update-quiz-policy.dto';
 import { QuestionType, UserRole } from '@prisma/client';
 
 @Injectable()
@@ -71,7 +72,12 @@ export class QuizzesService {
   /**
    * Helper to verify instructor owns the course that owns the lesson, or user is admin.
    */
-  private async verifyLessonOwnership(lessonId: string, userId: string, role: string) {
+  private async verifyLessonOwnership(
+    lessonId: string,
+    userId: string,
+    role: string,
+    stellarAddress?: string | null,
+  ) {
     const lesson = await this.prisma.lesson.findUnique({
       where: { id: lessonId },
       include: {
@@ -91,12 +97,59 @@ export class QuizzesService {
 
     if (role !== UserRole.ADMIN) {
       const course = lesson.module.course;
-      if (course.instructorAddress !== userId && course.instructor?.id !== userId) {
+      const isOwner =
+        course.instructorAddress === userId ||
+        course.instructor?.id === userId ||
+        (!!stellarAddress && course.instructorAddress === stellarAddress);
+      if (!isOwner) {
         throw new ForbiddenException('You are not authorized to manage questions for this course');
       }
     }
 
     return lesson;
+  }
+
+  /**
+   * Configure quiz pass mark, attempt limit, and retake cooldown for a lesson (#486).
+   */
+  async updateQuizPolicy(
+    lessonId: string,
+    dto: UpdateQuizPolicyDto,
+    userId: string,
+    userRole: string,
+    stellarAddress?: string | null,
+  ) {
+    await this.verifyLessonOwnership(lessonId, userId, userRole, stellarAddress);
+
+    if (
+      dto.passThreshold === undefined &&
+      dto.maxAttempts === undefined &&
+      dto.attemptCooldownMinutes === undefined
+    ) {
+      throw new BadRequestException(
+        'Provide at least one quiz policy field (passThreshold, maxAttempts, attemptCooldownMinutes)',
+      );
+    }
+
+    return this.prisma.lesson.update({
+      where: { id: lessonId },
+      data: {
+        ...(dto.passThreshold !== undefined && { passThreshold: dto.passThreshold }),
+        ...(dto.maxAttempts !== undefined && { maxAttempts: dto.maxAttempts }),
+        ...(dto.attemptCooldownMinutes !== undefined && {
+          attemptCooldownMinutes: dto.attemptCooldownMinutes,
+        }),
+      },
+      select: {
+        id: true,
+        title: true,
+        type: true,
+        passThreshold: true,
+        maxAttempts: true,
+        attemptCooldownMinutes: true,
+        updatedAt: true,
+      },
+    });
   }
 
   /**

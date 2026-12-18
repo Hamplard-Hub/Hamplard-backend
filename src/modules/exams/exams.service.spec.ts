@@ -349,4 +349,96 @@ describe('ExamsService', () => {
       await expect(service.getExamByCourse('course-1', student)).rejects.toThrow(NotFoundException);
     });
   });
+
+  describe('updateExam (Issue #487)', () => {
+    const mockExam = {
+      id: 'exam-1',
+      courseId: 'course-1',
+      title: 'Old Title',
+      description: 'Old description',
+      passingScore: 70,
+      cooldownHours: 24,
+      version: 1,
+      questions: [{ id: 'q1', question: 'Q1', options: ['A', 'B'], correctAnswer: [0], points: 1 }],
+      course: {
+        id: 'course-1',
+        instructor: { id: 'instructor-1' },
+        instructorAddress: 'GINSTR',
+      },
+    };
+
+    it('updates exam without bumping version when no attempts exist', async () => {
+      mockPrisma.exam.findUnique.mockResolvedValue(mockExam);
+      mockPrisma.examAttempt.findFirst.mockResolvedValue(null);
+      mockPrisma.exam.update.mockImplementation(({ data }: any) => Promise.resolve({ ...mockExam, ...data }));
+
+      const updated = await service.updateExam(
+        'exam-1',
+        { title: 'Fixed Title', passingScore: 80 },
+        'instructor-1',
+        UserRole.INSTRUCTOR,
+      );
+
+      expect(mockPrisma.exam.update).toHaveBeenCalledWith({
+        where: { id: 'exam-1' },
+        data: {
+          title: 'Fixed Title',
+          passingScore: 80,
+          version: 1,
+        },
+      });
+      expect(updated.version).toBe(1);
+    });
+
+    it('bumps exam version when attempts already exist', async () => {
+      mockPrisma.exam.findUnique.mockResolvedValue(mockExam);
+      mockPrisma.examAttempt.findFirst.mockResolvedValue({ id: 'attempt-1' });
+      mockPrisma.exam.update.mockImplementation(({ data }: any) => Promise.resolve({ ...mockExam, ...data }));
+
+      const updated = await service.updateExam(
+        'exam-1',
+        { passingScore: 75 },
+        'admin-1',
+        UserRole.ADMIN,
+      );
+
+      expect(mockPrisma.exam.update).toHaveBeenCalledWith({
+        where: { id: 'exam-1' },
+        data: {
+          passingScore: 75,
+          version: 2,
+        },
+      });
+      expect(updated.version).toBe(2);
+    });
+
+    it('rejects non-owner instructors with ForbiddenException', async () => {
+      mockPrisma.exam.findUnique.mockResolvedValue(mockExam);
+
+      await expect(
+        service.updateExam('exam-1', { title: 'Nope' }, 'other-instructor', UserRole.INSTRUCTOR),
+      ).rejects.toThrow(ForbiddenException);
+      expect(mockPrisma.exam.update).not.toHaveBeenCalled();
+    });
+
+    it('throws NotFoundException when exam does not exist', async () => {
+      mockPrisma.exam.findUnique.mockResolvedValue(null);
+
+      await expect(
+        service.updateExam('missing', { title: 'Nope' }, 'instructor-1', UserRole.INSTRUCTOR),
+      ).rejects.toThrow(NotFoundException);
+    });
+
+    it('throws BadRequestException for empty update payload or empty questions array', async () => {
+      mockPrisma.exam.findUnique.mockResolvedValue(mockExam);
+
+      await expect(
+        service.updateExam('exam-1', {}, 'instructor-1', UserRole.INSTRUCTOR),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        service.updateExam('exam-1', { questions: [] }, 'instructor-1', UserRole.INSTRUCTOR),
+      ).rejects.toThrow(BadRequestException);
+    });
+  });
 });

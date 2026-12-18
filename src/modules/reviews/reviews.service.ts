@@ -1,15 +1,30 @@
 // reviews.service.ts
-import { Injectable, NotFoundException, ForbiddenException, ConflictException } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  ForbiddenException,
+  ConflictException,
+  Optional,
+} from '@nestjs/common';
+import { NotificationType } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { EnrollmentsService } from '../enrollments/enrollments.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { CreateReviewDto } from './dto/create-review.dto';
 import { UpdateReviewDto } from './dto/update-review.dto';
+import { ReplyReviewDto } from './dto/reply-review.dto';
+
+export interface ReviewReplyActor {
+  id: string;
+  stellarAddress?: string | null;
+}
 
 @Injectable()
 export class ReviewsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly enrollmentsService: EnrollmentsService,
+    @Optional() private readonly notificationsService?: NotificationsService,
   ) {}
 
   async create(studentId: string, courseId: string, dto: CreateReviewDto) {
@@ -93,6 +108,97 @@ export class ReviewsService {
     await this.prisma.courseReview.delete({ where: { id: reviewId } });
     await this.recomputeCourseRating(review.courseId);
     return { message: 'Review deleted by admin' };
+  }
+
+  private async assertCourseOwnerForReview(
+    courseId: string,
+    reviewId: string,
+    actor: ReviewReplyActor,
+  ) {
+    const review = await this.prisma.courseReview.findUnique({
+      where: { id: reviewId },
+      include: {
+        course: {
+          select: {
+            id: true,
+            title: true,
+            instructorAddress: true,
+            instructor: { select: { id: true } },
+          },
+        },
+      },
+    });
+
+    if (!review || review.courseId !== courseId) {
+      throw new NotFoundException('Review not found');
+    }
+
+    const isOwner =
+      review.course.instructor?.id === actor.id ||
+      review.course.instructorAddress === actor.id ||
+      (!!actor.stellarAddress && review.course.instructorAddress === actor.stellarAddress);
+
+    if (!isOwner) {
+      throw new ForbiddenException('Only the course owner can reply to reviews');
+    }
+
+    return review;
+  }
+
+  async addReply(
+    courseId: string,
+    reviewId: string,
+    actor: ReviewReplyActor,
+    dto: ReplyReviewDto,
+  ) {
+    const review = await this.assertCourseOwnerForReview(courseId, reviewId, actor);
+
+    if (review.instructorReply !== null && review.instructorReply !== undefined) {
+      throw new ConflictException('A reply already exists for this review');
+    }
+
+    const now = new Date();
+    const updated = await this.prisma.courseReview.update({
+      where: { id: reviewId },
+      data: {
+        instructorReply: dto.reply,
+        repliedAt: now,
+        replyUpdatedAt: now,
+      },
+      include: { student: { select: { id: true, name: true, avatarUrl: true } } },
+    });
+
+    await this.notificationsService?.notifyUser(
+      review.studentId,
+      NotificationType.REVIEW_REPLY,
+      'Instructor replied to your review',
+      `The instructor of "${review.course.title}" replied to your review.`,
+      { courseId, reviewId },
+    );
+
+    return updated;
+  }
+
+  async updateReply(
+    courseId: string,
+    reviewId: string,
+    actor: ReviewReplyActor,
+    dto: ReplyReviewDto,
+  ) {
+    const review = await this.assertCourseOwnerForReview(courseId, reviewId, actor);
+
+    if (review.instructorReply === null || review.instructorReply === undefined) {
+      throw new NotFoundException('No instructor reply found for this review');
+    }
+
+    return this.prisma.courseReview.update({
+      where: { id: reviewId },
+      data: {
+        instructorReply: dto.reply,
+        replyUpdatedAt: new Date(),
+      },
+      include: { student: { select: { id: true, name: true, avatarUrl: true } } },
+    });
   }
 
   private async recomputeCourseRating(courseId: string) {
