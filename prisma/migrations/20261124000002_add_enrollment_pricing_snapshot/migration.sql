@@ -2,13 +2,14 @@
 -- at purchase time so reports and payouts are not recomputed from the
 -- current course.
 
--- AlterTable
+-- AlterTable (IF NOT EXISTS: listPrice and taxAmount are also added by
+-- 20261124000001_add_checkout_quotes, which was developed in parallel)
 ALTER TABLE "enrollments"
-    ADD COLUMN "listPrice" DECIMAL(65,30),
-    ADD COLUMN "platformFeeAmount" DECIMAL(65,30),
-    ADD COLUMN "taxAmount" DECIMAL(65,30) NOT NULL DEFAULT 0,
-    ADD COLUMN "discountAmount" DECIMAL(65,30) NOT NULL DEFAULT 0,
-    ADD COLUMN "discountSource" TEXT;
+    ADD COLUMN IF NOT EXISTS "listPrice" DECIMAL(65,30),
+    ADD COLUMN IF NOT EXISTS "platformFeeAmount" DECIMAL(65,30),
+    ADD COLUMN IF NOT EXISTS "taxAmount" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS "discountAmount" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS "discountSource" TEXT;
 
 -- Backfill: snapshot the current course price. Anything paid above the list
 -- price is treated as tax (checkout total = price + tax), anything below it
