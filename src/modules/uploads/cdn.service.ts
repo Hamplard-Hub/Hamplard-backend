@@ -8,6 +8,10 @@ import { ConfigService } from '@nestjs/config';
 import axios from 'axios';
 import * as crypto from 'crypto';
 
+import {
+  DEV_CDN_SIGNING_SECRET,
+  Environment,
+} from '../../common/config/env.validation';
 import { PrismaService } from '../../common/prisma/prisma.service';
 
 export type CdnAssetVisibility = 'public' | 'private';
@@ -79,10 +83,20 @@ export class CdnService {
     this.originBaseUrl = this.stripTrailingSlash(
       this.config.get<string>('CDN_ORIGIN_BASE_URL', defaultOrigin),
     );
-    this.signingSecret = this.config.get<string>(
-      'CDN_SIGNING_SECRET',
-      'hamplard-cdn-dev-secret',
-    );
+    const configuredSecret = this.config.get<string>('CDN_SIGNING_SECRET')?.trim();
+    const nodeEnv = this.config.get<string>('NODE_ENV');
+    if (configuredSecret) {
+      this.signingSecret = configuredSecret;
+    } else if (nodeEnv === Environment.Development) {
+      this.signingSecret = DEV_CDN_SIGNING_SECRET;
+      this.logger.warn(
+        'CDN_SIGNING_SECRET is not set; using insecure development default.',
+      );
+    } else {
+      throw new Error(
+        'CDN_SIGNING_SECRET must be set when NODE_ENV is not "development"',
+      );
+    }
     this.defaultSignedTtl = this.config.get<number>(
       'CDN_SIGNED_URL_TTL_SECONDS',
       3600,

@@ -13,6 +13,8 @@ import {
 } from 'class-validator';
 import { parseBoolean } from './env.util';
 
+export const DEV_CDN_SIGNING_SECRET = 'hamplard-cdn-dev-secret';
+
 export enum Environment {
   Development = 'development',
   Production = 'production',
@@ -654,16 +656,20 @@ export function validate(config: Record<string, unknown>): EnvironmentVariables 
   // Strict checks for production environment
   if (validatedConfig.NODE_ENV === Environment.Production) {
     const isPlaceholderSecret = (val?: string) =>
-      !val ||
+      !val?.trim() ||
       val.includes('change-in-production') ||
       val.includes('change-me') ||
-      val === 'your-super-secret-jwt-key-change-in-production';
+      val === 'your-super-secret-jwt-key-change-in-production' ||
+      val === DEV_CDN_SIGNING_SECRET;
 
     if (isPlaceholderSecret(validatedConfig.JWT_SECRET)) {
       validationErrors.push('- JWT_SECRET: must be set to a secure, non-default value in production');
     }
     if (isPlaceholderSecret(validatedConfig.JWT_REFRESH_SECRET)) {
       validationErrors.push('- JWT_REFRESH_SECRET: must be set to a secure, non-default value in production');
+    }
+    if (isPlaceholderSecret(validatedConfig.CDN_SIGNING_SECRET)) {
+      validationErrors.push('- CDN_SIGNING_SECRET: must be set to a secure, non-default value in production');
     }
     if (!config.DATABASE_URL) {
       validationErrors.push('- DATABASE_URL: must be explicitly provided in production');

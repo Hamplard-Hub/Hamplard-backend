@@ -1,4 +1,4 @@
-import { validate, Environment, LogLevel } from './env.validation';
+import { validate, Environment, DEV_CDN_SIGNING_SECRET } from './env.validation';
 
 describe('Environment Validation', () => {
   it('parses a valid default development configuration', () => {
@@ -62,8 +62,8 @@ describe('Environment Validation', () => {
     expect(() => validate(raw)).toThrow(/JWT_SECRET: must be set to a secure, non-default value in production/);
   });
 
-  it('passes in production when all production requirements are satisfied', () => {
-    const raw = {
+  it('fails fast in production when CDN_SIGNING_SECRET is missing, blank, or a placeholder', () => {
+    const baseProd = {
       NODE_ENV: 'production',
       JWT_SECRET: 'super-secure-production-secret-1234567890',
       JWT_REFRESH_SECRET: 'super-secure-production-refresh-secret-1234567890',
@@ -72,8 +72,40 @@ describe('Environment Validation', () => {
       HAMPLARD_CONTRACT_ID: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
     };
 
+    expect(() => validate(baseProd)).toThrow(
+      /CDN_SIGNING_SECRET: must be set to a secure, non-default value in production/,
+    );
+    expect(() => validate({ ...baseProd, CDN_SIGNING_SECRET: '   ' })).toThrow(
+      /CDN_SIGNING_SECRET: must be set to a secure, non-default value in production/,
+    );
+    expect(() => validate({ ...baseProd, CDN_SIGNING_SECRET: 'change-me-cdn-signing-secret' })).toThrow(
+      /CDN_SIGNING_SECRET: must be set to a secure, non-default value in production/,
+    );
+    expect(() => validate({ ...baseProd, CDN_SIGNING_SECRET: DEV_CDN_SIGNING_SECRET })).toThrow(
+      /CDN_SIGNING_SECRET: must be set to a secure, non-default value in production/,
+    );
+  });
+
+  it('allows development boot with no CDN_SIGNING_SECRET configured', () => {
+    const validated = validate({ NODE_ENV: 'development' });
+    expect(validated.NODE_ENV).toBe(Environment.Development);
+    expect(validated.CDN_SIGNING_SECRET).toBeUndefined();
+  });
+
+  it('passes in production when all production requirements are satisfied', () => {
+    const raw = {
+      NODE_ENV: 'production',
+      JWT_SECRET: 'super-secure-production-secret-1234567890',
+      JWT_REFRESH_SECRET: 'super-secure-production-refresh-secret-1234567890',
+      CDN_SIGNING_SECRET: 'super-secure-production-cdn-secret-1234567890',
+      DATABASE_URL: 'postgresql://prod_user:prod_pass@db.hamplard.com:5432/hamplard_prod',
+      STELLAR_RPC_URL: 'https://soroban-rpc.mainnet.stellar.org',
+      HAMPLARD_CONTRACT_ID: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    };
+
     const validated = validate(raw);
     expect(validated.NODE_ENV).toBe(Environment.Production);
     expect(validated.JWT_SECRET).toBe('super-secure-production-secret-1234567890');
+    expect(validated.CDN_SIGNING_SECRET).toBe('super-secure-production-cdn-secret-1234567890');
   });
 });

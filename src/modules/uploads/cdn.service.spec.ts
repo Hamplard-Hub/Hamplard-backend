@@ -70,6 +70,53 @@ describe('CdnService', () => {
     delete configMap.CDN_PURGE_URL;
   });
 
+  describe('CDN_SIGNING_SECRET configuration', () => {
+    const createWithConfig = (values: Record<string, string | number | undefined>) =>
+      Test.createTestingModule({
+        providers: [
+          CdnService,
+          {
+            provide: ConfigService,
+            useValue: {
+              get: jest.fn((key: string, defaultValue?: unknown) =>
+                values[key] !== undefined ? values[key] : defaultValue,
+              ),
+            },
+          },
+          {
+            provide: require('../../common/prisma/prisma.service').PrismaService,
+            useValue: mockPrisma,
+          },
+        ],
+      }).compile();
+
+    it('uses the dev default only when NODE_ENV is development', async () => {
+      const module = await createWithConfig({ NODE_ENV: 'development' });
+      const devCdn = module.get(CdnService);
+
+      const signed = devCdn.generateCdnUrl('/uploads/videos/lesson.mp4', {
+        visibility: 'private',
+      });
+      expect(signed.cdnUrl).toContain('&signature=');
+      expect(devCdn.validateSignedUrl(signed.cdnUrl).valid).toBe(true);
+    });
+
+    it('throws when CDN_SIGNING_SECRET is missing outside development', async () => {
+      await expect(createWithConfig({ NODE_ENV: 'production' })).rejects.toThrow(
+        /CDN_SIGNING_SECRET/,
+      );
+      await expect(createWithConfig({ NODE_ENV: 'test' })).rejects.toThrow(
+        /CDN_SIGNING_SECRET/,
+      );
+      await expect(createWithConfig({})).rejects.toThrow(
+        /CDN_SIGNING_SECRET/,
+      );
+      await expect(
+        createWithConfig({ NODE_ENV: 'production', CDN_SIGNING_SECRET: '   ' }),
+      ).rejects.toThrow(/CDN_SIGNING_SECRET/);
+    });
+  });
+
   describe('generateCdnUrl()', () => {
     it('generates a public CDN URL for an upload path', () => {
       const result = service.generateCdnUrl('/uploads/videos/lesson.mp4');
