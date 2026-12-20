@@ -81,6 +81,6 @@ import { RedisRateLimitModule } from '../../common/redis-rate-limit/redis-rate-l
     TwoFactorService,
     CacheService,
   ],
-  exports: [AuthService, OtpService, SessionsService],
+  exports: [AuthService, OtpService, SessionsService, JwtModule],
 })
 export class AuthModule {}
