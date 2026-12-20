@@ -8,12 +8,15 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
+  Query,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { CommentModerationService } from './comment-moderation.service';
 import { CreateCommentDto } from './dto/create-comment.dto';
+import { CommentQueryDto } from './dto/comment-query.dto';
 import { ReviewCommentDto } from './dto/review-comment.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { OptionalJwtAuthGuard } from '../../common/guards/optional-jwt-auth.guard';
 import { RolesGuard, Roles } from '../../common/guards/roles.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { UserRole } from '@prisma/client';
@@ -23,6 +26,10 @@ import { UserRole } from '@prisma/client';
 export class DiscussionsController {
   constructor(private readonly commentModerationService: CommentModerationService) {}
 
+  // ----------------------------------------------------------
+  // COMMENTS & MODERATION
+  // ----------------------------------------------------------
+
   @Post('comments')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
@@ -30,21 +37,33 @@ export class DiscussionsController {
   @HttpCode(HttpStatus.CREATED)
   createComment(
     @CurrentUser('id') userId: string,
+    @CurrentUser('role') role: UserRole,
     @Body() dto: CreateCommentDto,
   ) {
-    return this.commentModerationService.createComment(userId, dto);
+    return this.commentModerationService.createComment(userId, dto, role);
   }
 
   @Get('comments/discussion/:discussionId')
   @ApiOperation({ summary: 'List visible comments for a discussion thread' })
-  findCommentsForDiscussion(@Param('discussionId') discussionId: string) {
-    return this.commentModerationService.findCommentsForDiscussion(discussionId);
+  findCommentsForDiscussion(
+    @Param('discussionId') discussionId: string,
+    @Query() query: CommentQueryDto,
+  ) {
+    return this.commentModerationService.findCommentsForDiscussion(
+      discussionId,
+      query.page,
+      query.limit,
+    );
   }
 
   @Get('comments/:id')
-  @ApiOperation({ summary: 'Get a single discussion comment by ID' })
-  findComment(@Param('id') id: string) {
-    return this.commentModerationService.findCommentById(id);
+  @UseGuards(OptionalJwtAuthGuard)
+  @ApiOperation({ summary: 'Get a single discussion comment by ID (hidden/rejected comments are admin-only)' })
+  findComment(
+    @Param('id') id: string,
+    @CurrentUser('role') role?: UserRole,
+  ) {
+    return this.commentModerationService.findCommentById(id, role);
   }
 
   @Get('moderation/flagged')
@@ -52,8 +71,8 @@ export class DiscussionsController {
   @Roles(UserRole.ADMIN)
   @ApiBearerAuth()
   @ApiOperation({ summary: 'List flagged discussion comments awaiting moderation' })
-  findFlaggedComments() {
-    return this.commentModerationService.findFlaggedComments();
+  findFlaggedComments(@Query() query: CommentQueryDto) {
+    return this.commentModerationService.findFlaggedComments(query.page, query.limit);
   }
 
   @Get('moderation/summary')

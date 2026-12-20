@@ -14,18 +14,34 @@ import { GoogleAuthGuard } from './google-auth.guard';
 import { OtpController } from './otp.controller';
 import { OtpService } from './otp.service';
 import { ReferralsModule } from '../referrals/referrals.module';
+import { NotificationsModule } from '../notifications/notifications.module';
 import { RefreshTokenService } from './refresh-token.service';
 import { SessionsController } from './sessions.controller';
 import { SessionsService } from './sessions.service';
 import { TwoFactorController } from './two-factor.controller';
 import { TwoFactorService } from './two-factor.service';
+import { CacheService } from '../../common/cache/cache.service';
+import { AuthUserCacheModule } from '../../common/auth-user/auth-user-cache.module';
+import { FeatureFlagsModule } from '../feature-flags/feature-flags.module';
 
 import { ThrottlerModule } from '@nestjs/throttler';
+import { RedisRateLimitModule } from '../../common/redis-rate-limit/redis-rate-limit.module';
 
 @Module({
   imports: [
     PassportModule,
-    ThrottlerModule.forRoot([{ ttl: 60000, limit: 100 }]),
+    ThrottlerModule.forRootAsync({
+      imports: [ConfigModule],
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) => [
+        {
+          ttl: config.get<number>('THROTTLE_TTL', 60) * 1000,
+          limit: config.get<number>('THROTTLE_LIMIT', 100),
+        },
+      ],
+    }),
+    RedisRateLimitModule,
+    AuthUserCacheModule,
     JwtModule.registerAsync({
       imports: [ConfigModule],
       inject: [ConfigService],
@@ -35,6 +51,8 @@ import { ThrottlerModule } from '@nestjs/throttler';
       }),
     }),
     ReferralsModule,
+    NotificationsModule,
+    FeatureFlagsModule,
   ],
   controllers: [
     AuthController,
@@ -61,6 +79,7 @@ import { ThrottlerModule } from '@nestjs/throttler';
     SessionsService,
     RefreshTokenService,
     TwoFactorService,
+    CacheService,
   ],
   exports: [AuthService, OtpService, SessionsService],
 })

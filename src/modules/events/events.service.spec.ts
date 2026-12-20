@@ -5,11 +5,20 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { CoursesService } from '../courses/courses.service';
 import { ConfigService } from '@nestjs/config';
 import { SchedulerRegistry } from '@nestjs/schedule';
+import { Address, Keypair, nativeToScVal, xdr } from '@stellar/stellar-sdk';
 import {
   EventsService,
   EVENT_POLLER_CHECKPOINT_KEY,
   EVENT_POLLER_INTERVAL_NAME,
+  MAX_HANDLER_ATTEMPTS,
 } from './events.service';
+
+jest.mock('../notifications/notifications.service', () => ({
+  NotificationsService: class NotificationsService {},
+}));
+jest.mock('../courses/courses.service', () => ({
+  CoursesService: class CoursesService {},
+}));
 
 /**
  * SchedulerRegistry stand-in that records registered intervals and clears
@@ -221,6 +230,8 @@ describe('EventsService — ledger checkpoint (Issue #80)', () => {
         mockStellar as any,
         mockNotifications as any,
         mockCourses as any,
+        { get: jest.fn() } as any,
+        buildMockScheduler() as any,
       );
       await restarted.onModuleInit();
       mockStellar.fetchContractEvents.mockReset().mockResolvedValue({
@@ -295,40 +306,51 @@ describe('EventsService — ledger checkpoint (Issue #80)', () => {
       mockPrisma.chainEvent.updateMany.mockResolvedValue({ count: 1 });
     });
 
-    it('upserts events by unique event id instead of always inserting', async () => {
-      mockStellar.fetchContractEvents.mockResolvedValue([
-        { ledger: 105, topic: ['course_registered'], value: 'COURSE-1', txHash: 'a', id: 'evt-1' },
-      ]);
+    it('creates events by unique event id', async () => {
+      mockStellar.fetchContractEvents.mockResolvedValue({
+        latestLedger: 110,
+        events: [
+          { ledger: 105, pagingToken: '105-0', topic: ['course_registered'], value: 'COURSE-1', txHash: 'a', id: 'evt-1' },
+        ],
+      });
+      mockPrisma.chainEvent.create.mockResolvedValue({ id: 'evt-1' });
 
       await service.pollEvents();
 
-      expect(mockPrisma.chainEvent.create).not.toHaveBeenCalled();
-      expect(mockPrisma.chainEvent.upsert).toHaveBeenCalledWith(
+      expect(mockPrisma.chainEvent.create).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: { eventId: 'evt-1' },
+          data: expect.objectContaining({ eventId: 'evt-1' }),
         }),
       );
     });
 
     it('marks processed after a handler succeeds', async () => {
-      mockStellar.fetchContractEvents.mockResolvedValue([
-        { ledger: 105, topic: ['course_registered'], value: 'COURSE-1', txHash: 'a', id: 'evt-1' },
-      ]);
+      mockStellar.fetchContractEvents.mockResolvedValue({
+        latestLedger: 110,
+        events: [
+          { ledger: 105, pagingToken: '105-0', topic: ['course_registered'], value: 'COURSE-1', txHash: 'a', id: 'evt-1' },
+        ],
+      });
+      mockPrisma.chainEvent.create.mockResolvedValue({ id: 'evt-1' });
 
       await service.pollEvents();
 
       expect(mockPrisma.chainEvent.update).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: { eventId: 'evt-1' },
+          where: { id: 'evt-1' },
           data: expect.objectContaining({ processed: true }),
         }),
       );
     });
 
     it('records handler errors without marking the event processed', async () => {
-      mockStellar.fetchContractEvents.mockResolvedValue([
-        { ledger: 105, topic: ['course_registered'], value: 'COURSE-1', txHash: 'a', id: 'evt-1' },
-      ]);
+      mockStellar.fetchContractEvents.mockResolvedValue({
+        latestLedger: 110,
+        events: [
+          { ledger: 105, pagingToken: '105-0', topic: ['course_registered'], value: 'COURSE-1', txHash: 'a', id: 'evt-1' },
+        ],
+      });
+      mockPrisma.chainEvent.create.mockResolvedValue({ id: 'evt-1' });
       mockPrisma.chainEvent.update.mockRejectedValueOnce(new Error('handler failed'));
 
       await expect(service.pollEvents()).resolves.not.toThrow();
@@ -470,11 +492,99 @@ describe('EventsService — poller scheduling & re-entrancy (Issue #229)', () =>
   });
 });
 
+describe('EventsService — handler retries', () => {
+  it('records failed handler attempts and exposes exhausted events as dead letters', async () => {
+    const prisma = {
+      chainEvent: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'event-1',
+            eventName: 'course_paused',
+            payload: 'course-1',
+            attemptCount: 0,
+          },
+        ]),
+        update: jest.fn().mockResolvedValue({}),
+      },
+    };
+    const courses = { pauseCourse: jest.fn().mockRejectedValue(new Error('database timeout')) };
+    const service = new EventsService(
+      prisma as any,
+      {} as any,
+      { notifyUser: jest.fn() } as any,
+      courses as any,
+      { get: jest.fn() } as any,
+      buildMockScheduler() as any,
+    );
+
+    await service.retryFailedEvents();
+
+    expect(prisma.chainEvent.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'event-1' },
+        data: expect.objectContaining({
+          processed: false,
+          attemptCount: 1,
+          handlerError: 'database timeout',
+          retryAt: expect.any(Date),
+        }),
+      }),
+    );
+  });
+
+  it('marks exhausted failures as dead letters for admin listing', async () => {
+    const prisma = {
+      chainEvent: {
+        update: jest.fn().mockResolvedValue({}),
+        findMany: jest.fn().mockResolvedValue([{ id: 'event-1', attemptCount: 5 }]),
+        count: jest.fn().mockResolvedValue(1),
+      },
+      $transaction: jest.fn((queries) => Promise.all(queries)),
+    };
+    const service = new EventsService(
+      prisma as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      buildMockScheduler() as any,
+    );
+
+    await (service as any).recordHandlerFailure(
+      'event-1',
+      'database timeout',
+      MAX_HANDLER_ATTEMPTS,
+    );
+    const result = await service.findDeadLetterEvents();
+
+    expect(prisma.chainEvent.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          attemptCount: MAX_HANDLER_ATTEMPTS,
+          retryAt: null,
+        }),
+      }),
+    );
+    expect(prisma.chainEvent.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          processed: false,
+          attemptCount: { gte: MAX_HANDLER_ATTEMPTS },
+        },
+      }),
+    );
+    expect(result.meta.total).toBe(1);
+  });
+});
+
 describe('EventsService — course status sync via CoursesService (Issue #232)', () => {
   let service: EventsService;
 
   const mockPrisma = {
-    chainEvent: { create: jest.fn().mockResolvedValue({}) },
+    chainEvent: {
+      create: jest.fn().mockResolvedValue({ id: 'event-1' }),
+      update: jest.fn().mockResolvedValue({}),
+    },
     course: { update: jest.fn(), updateMany: jest.fn() },
   };
   const mockCourses = {
@@ -487,6 +597,8 @@ describe('EventsService — course status sync via CoursesService (Issue #232)',
     (service as any).processEvent({ ledger: 101, topic: [eventName], value: courseId });
 
   beforeEach(async () => {
+    mockPrisma.chainEvent.create.mockResolvedValue({ id: 'event-1' });
+    mockPrisma.chainEvent.update.mockResolvedValue({});
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         EventsService,
@@ -516,9 +628,148 @@ describe('EventsService — course status sync via CoursesService (Issue #232)',
     expect(mockPrisma.course.updateMany).not.toHaveBeenCalled();
   });
 
-  it('course_approved swallows sync failures so polling continues', async () => {
+  it('records course approval sync failures for retry', async () => {
     mockCourses.approveCourse.mockRejectedValueOnce(new Error('db down'));
 
-    await expect(emit('course_approved', 'C-1')).resolves.toBeUndefined();
+    await expect(emit('course_approved', 'C-1')).resolves.toBe(true);
+    expect(mockPrisma.chainEvent.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          processed: false,
+          attemptCount: 1,
+          handlerError: 'db down',
+        }),
+      }),
+    );
+  });
+});
+
+describe('EventsService — Soroban ScVal event decoding (Issue #226)', () => {
+  let service: EventsService;
+  const rows: any[] = [];
+  const mockPrisma = {
+    chainEvent: {
+      create: jest.fn(),
+      update: jest.fn().mockResolvedValue({}),
+    },
+  };
+  const mockCourses = {};
+  const mockNotifications = { notifyUser: jest.fn() };
+  const studentAddress = Keypair.random().publicKey();
+  const largeAmount = 9_007_199_254_740_993n;
+  const tuple = (...values: xdr.ScVal[]) => xdr.ScVal.scvVec(values);
+
+  const fixtures = [
+    {
+      eventName: 'course_registered',
+      handler: 'handleCourseRegistered',
+      value: xdr.ScVal.scvString('COURSE-1'),
+      expected: 'COURSE-1',
+    },
+    {
+      eventName: 'course_approved',
+      handler: 'handleCourseApproved',
+      value: xdr.ScVal.scvString('COURSE-1'),
+      expected: 'COURSE-1',
+    },
+    {
+      eventName: 'course_paused',
+      handler: 'handleCoursePaused',
+      value: xdr.ScVal.scvString('COURSE-1'),
+      expected: 'COURSE-1',
+    },
+    {
+      eventName: 'course_archived',
+      handler: 'handleCourseArchived',
+      value: xdr.ScVal.scvString('COURSE-1'),
+      expected: 'COURSE-1',
+    },
+    {
+      eventName: 'student_enrolled',
+      handler: 'handleStudentEnrolled',
+      value: tuple(
+        xdr.ScVal.scvString('COURSE-1'),
+        new Address(studentAddress).toScVal(),
+        nativeToScVal(largeAmount, { type: 'i128' }),
+      ),
+      expected: ['COURSE-1', studentAddress, largeAmount.toString()],
+    },
+    {
+      eventName: 'course_completed',
+      handler: 'handleCourseCompleted',
+      value: tuple(
+        xdr.ScVal.scvString('COURSE-1'),
+        new Address(studentAddress).toScVal(),
+      ),
+      expected: ['COURSE-1', studentAddress],
+    },
+    {
+      eventName: 'certificate_issued',
+      handler: 'handleCertificateIssued',
+      value: tuple(
+        xdr.ScVal.scvString('CERT-1'),
+        new Address(studentAddress).toScVal(),
+        xdr.ScVal.scvString('COURSE-1'),
+      ),
+      expected: ['CERT-1', studentAddress, 'COURSE-1'],
+    },
+    {
+      eventName: 'certificate_revoked',
+      handler: 'handleCertificateRevoked',
+      value: xdr.ScVal.scvString('CERT-1'),
+      expected: 'CERT-1',
+    },
+  ];
+
+  beforeEach(async () => {
+    rows.length = 0;
+
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        EventsService,
+        { provide: PrismaService, useValue: mockPrisma },
+        { provide: StellarService, useValue: {} },
+        { provide: NotificationsService, useValue: mockNotifications },
+        { provide: CoursesService, useValue: mockCourses },
+        { provide: ConfigService, useValue: { get: jest.fn() } },
+        { provide: SchedulerRegistry, useValue: buildMockScheduler() },
+      ],
+    }).compile();
+
+    service = module.get(EventsService);
+    jest.clearAllMocks();
+    mockPrisma.chainEvent.create.mockImplementation(({ data }) => {
+      rows.push(data);
+      return Promise.resolve({ id: `row-${rows.length}` });
+    });
+  });
+
+  it.each(fixtures)('decodes and dispatches $eventName', async (fixture) => {
+    const handler = jest
+      .spyOn(service as any, fixture.handler)
+      .mockResolvedValue(undefined);
+    const event = {
+      id: `event-${fixture.eventName}`,
+      ledger: 101,
+      pagingToken: '101-0',
+      txHash: 'tx-1',
+      topic: [xdr.ScVal.scvSymbol(fixture.eventName)],
+      value: fixture.value,
+    };
+
+    await (service as any).processEvent(event);
+
+    expect(handler).toHaveBeenCalledWith(fixture.expected);
+    expect(rows[0]).toEqual(
+      expect.objectContaining({
+        eventName: fixture.eventName,
+        payload: fixture.expected,
+      }),
+    );
+    expect(mockPrisma.chainEvent.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ processed: true }),
+      }),
+    );
   });
 });

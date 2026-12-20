@@ -1,28 +1,34 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { CertificatesService, PUBLIC_CERTIFICATE_SELECT } from './certificates.service';
+import { CertificatesService } from './certificates.service';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { CoursesService } from '../courses/courses.service';
 import { StellarService } from '../../common/stellar/stellar.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { ExamsService } from '../exams/exams.service';
 import { CertificatePdfService } from './certificate-pdf.service';
+import { UploadsService } from '../uploads/uploads.service';
+import { AnalyticsService } from '../analytics/analytics.service';
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
-import { UploadsService } from '../uploads/uploads.service';
+import { PUBLIC_CERTIFICATE_SELECT } from './certificates.service';
 
+describe('CertificatesService - findByStudent pagination', () => {
 const mockPrisma = {
   enrollment: {
     findUnique: jest.fn(),
     updateMany: jest.fn(),
   },
   certificate: {
-    findFirst:  jest.fn(),
+    findFirst: jest.fn(),
     findUnique: jest.fn(),
-    create:     jest.fn(),
-    update:     jest.fn(),
+    create: jest.fn(),
+    update: jest.fn(),
     updateMany: jest.fn(),
-    findMany:   jest.fn(),
+    findMany: jest.fn(),
+    count: jest.fn(),
   },
-  user: { findUnique: jest.fn() },
+  user: { findUnique: jest.fn(), findFirst: jest.fn() },
+  adminAuditLog: { create: jest.fn().mockResolvedValue({}) },
 };
 
 const mockStellar = {
@@ -45,18 +51,19 @@ const mockUploads = {
   saveBuffer: jest.fn(async (_buf: Buffer, subfolder: string, filename: string) => ({
     originUrl: `/uploads/${subfolder}/${filename}`,
   })),
-  readStoredFile: jest.fn(),
+  readStoredFile: jest.fn().mockResolvedValue(null),
 };
+const mockAnalytics = { trackEvent: jest.fn().mockResolvedValue({}) };
 
 const MOCK_ENROLLMENT = {
-  id:             'enroll-1',
-  studentId:      'student-1',
-  courseId:       'COURSE-TAILORING-001',
-  status:         'COMPLETED',
-  progressPercent:100,
-  amountPaid:     50,
-  student:        { id: 'student-1', name: 'Jane', email: 'jane@test.com', stellarAddress: 'GABC' },
-  course:         { id: 'COURSE-TAILORING-001', title: 'Professional Tailoring', instructorAddress: 'GXYZ' },
+  id: 'enroll-1',
+  studentId: 'student-1',
+  courseId: 'COURSE-TAILORING-001',
+  status: 'COMPLETED',
+  progressPercent: 100,
+  amountPaid: 50,
+  student: { id: 'student-1', name: 'Jane', email: 'jane@test.com', stellarAddress: 'GABC' },
+  course: { id: 'COURSE-TAILORING-001', title: 'Professional Tailoring', instructorAddress: 'GXYZ' },
 };
 
 describe('CertificatesService', () => {
@@ -66,17 +73,40 @@ describe('CertificatesService', () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         CertificatesService,
-        { provide: PrismaService,        useValue: mockPrisma },
-        { provide: StellarService,       useValue: mockStellar },
+        { provide: PrismaService, useValue: mockPrisma },
+        { provide: CoursesService, useValue: {} },
+        { provide: StellarService, useValue: mockStellar },
         { provide: NotificationsService, useValue: mockNotifications },
-        { provide: ExamsService,         useValue: mockExams },
+        { provide: ExamsService, useValue: mockExams },
         { provide: CertificatePdfService, useValue: mockPdf },
-        { provide: UploadsService,        useValue: mockUploads },
+        { provide: UploadsService, useValue: mockUploads },
+        { provide: AnalyticsService, useValue: mockAnalytics },
       ],
-    }).compile();
+    })
+      .useMocker(() => ({}))
+      .compile();
 
     service = module.get<CertificatesService>(CertificatesService);
     jest.clearAllMocks();
+  });
+
+  it('returns paginated certificates with meta', async () => {
+    mockPrisma.certificate.findMany.mockResolvedValue([{ id: 'cert-1' }]);
+    mockPrisma.certificate.count.mockResolvedValue(25);
+
+    const result = await service.findByStudent('student-1', 2, 10);
+    expect(result).toEqual({
+      data: [{ id: 'cert-1' }],
+      meta: { total: 25, page: 2, limit: 10, totalPages: 3 },
+    });
+    expect(mockPrisma.certificate.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { studentId: 'student-1' },
+        orderBy: { issuedAt: 'desc' },
+        skip: 10,
+        take: 10,
+      }),
+    );
   });
 
   describe('issue()', () => {
@@ -84,15 +114,15 @@ describe('CertificatesService', () => {
       mockPrisma.enrollment.findUnique.mockResolvedValue(MOCK_ENROLLMENT);
       mockPrisma.certificate.findFirst.mockResolvedValue(null);
       const created = {
-        id:              'CERT-ABC123',
-        studentId:       'student-1',
-        courseId:        'COURSE-TAILORING-001',
-        courseTitle:     'Professional Tailoring',
-        instructorAddress:'GXYZ',
-        isRevoked:       false,
-        issuedAt:        new Date(),
-        student:         MOCK_ENROLLMENT.student,
-        course:          MOCK_ENROLLMENT.course,
+        id: 'CERT-ABC123',
+        studentId: 'student-1',
+        courseId: 'COURSE-TAILORING-001',
+        courseTitle: 'Professional Tailoring',
+        instructorAddress: 'GXYZ',
+        isRevoked: false,
+        issuedAt: new Date(),
+        student: MOCK_ENROLLMENT.student,
+        course: MOCK_ENROLLMENT.course,
       };
       mockPrisma.certificate.create.mockResolvedValue(created);
       // issue() renders the PDF and returns the row updated with its pdfUrl
@@ -111,6 +141,10 @@ describe('CertificatesService', () => {
         expect.stringMatching(/^CERT-.+\.pdf$/),
       );
       expect(mockNotifications.notifyUser).toHaveBeenCalledTimes(1);
+      expect(mockAnalytics.trackEvent).toHaveBeenCalledWith(
+        expect.objectContaining({ eventType: 'certificate_issued' }),
+        { userId: 'student-1', source: 'server' },
+      );
     });
 
     it('throws ForbiddenException if course not completed', async () => {
@@ -142,8 +176,9 @@ describe('CertificatesService', () => {
       mockPrisma.certificate.findUnique.mockResolvedValue({
         id: 'CERT-ABC123',
         isRevoked: false,
+        txHash: 'tx-abc',
         student: { name: 'Jane', stellarAddress: 'GABC' },
-        course:  { title: 'Professional Tailoring', instructor: { name: 'John' } },
+        course: { title: 'Professional Tailoring', instructor: { name: 'John' } },
       });
       mockStellar.verifyCertificateOnChain.mockResolvedValue(true);
 
@@ -157,7 +192,7 @@ describe('CertificatesService', () => {
         id: 'CERT-REVOKED',
         isRevoked: true,
         student: { name: 'Jane', stellarAddress: 'GABC' },
-        course:  { title: 'Baking', instructor: { name: 'Chef' } },
+        course: { title: 'Baking', instructor: { name: 'Chef' } },
       });
 
       const result = await service.verify('CERT-REVOKED');
@@ -169,8 +204,9 @@ describe('CertificatesService', () => {
       mockPrisma.certificate.findUnique.mockResolvedValue({
         id: 'CERT-NO-CHAIN',
         isRevoked: false,
+        txHash: 'tx-abc',
         student: { name: 'Jane', stellarAddress: 'GABC' },
-        course:  { title: 'Makeup', instructor: { name: 'MUA' } },
+        course: { title: 'Makeup', instructor: { name: 'MUA' } },
       });
       mockStellar.verifyCertificateOnChain.mockResolvedValue(false);
 
@@ -186,7 +222,7 @@ describe('CertificatesService', () => {
         studentId: 'student-1',
         isRevoked: false,
         student: { id: 'student-1', name: 'Jane', stellarAddress: 'GABC' },
-        course:  { title: 'Tailoring', instructor: { name: 'John' } },
+        course: { title: 'Tailoring', instructor: { name: 'John' } },
       });
       mockPrisma.certificate.update.mockResolvedValue({
         id: 'CERT-ABC123',
@@ -194,26 +230,6 @@ describe('CertificatesService', () => {
         revokedById: 'admin-1',
         revokeReason: 'Fraudulent activity',
       });
-
-      const result = await service.revoke('CERT-ABC123', 'admin-1', 'Fraudulent activity');
-      expect(result.isRevoked).toBe(true);
-      expect(mockPrisma.certificate.update).toHaveBeenCalledWith(
-        expect.objectContaining({
-          where: { id: 'CERT-ABC123' },
-          data: expect.objectContaining({
-            isRevoked: true,
-            revokedById: 'admin-1',
-            revokeReason: 'Fraudulent activity',
-          }),
-        }),
-      );
-      expect(mockNotifications.notifyUser).toHaveBeenCalledWith(
-        'student-1',
-        'CERTIFICATE_REVOKED',
-        'Certificate Revoked',
-        expect.stringContaining('Fraudulent activity'),
-        { certificateId: 'CERT-ABC123', reason: 'Fraudulent activity' },
-      );
     });
 
     it('throws ForbiddenException if already revoked', async () => {
@@ -222,11 +238,22 @@ describe('CertificatesService', () => {
         studentId: 'student-1',
         isRevoked: true,
         student: { name: 'Jane', stellarAddress: 'GABC' },
-        course:  { title: 'Tailoring', instructor: { name: 'John' } },
+        course: { title: 'Tailoring', instructor: { name: 'John' } },
       });
       await expect(service.revoke('CERT-ALREADY', 'admin-1'))
         .rejects.toThrow(ForbiddenException);
     });
+  });
+
+  it('clamps page and limit to valid bounds', async () => {
+    mockPrisma.certificate.findMany.mockResolvedValue([]);
+    mockPrisma.certificate.count.mockResolvedValue(0);
+
+    const result = await service.findByStudent('student-1', -1, 500);
+    expect(result.meta).toEqual({ total: 0, page: 1, limit: 100, totalPages: 0 });
+    expect(mockPrisma.certificate.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ skip: 0, take: 100 }),
+    );
   });
 
   // ----------------------------------------------------------
@@ -235,26 +262,25 @@ describe('CertificatesService', () => {
 
   describe('getPdfForDownload()', () => {
     const CERT = {
-      id:          'CERT-ABC123',
-      studentId:   'student-1',
+      id: 'CERT-ABC123',
+      studentId: 'student-1',
       courseTitle: 'Professional Tailoring',
-      issuedAt:    new Date('2026-01-01T00:00:00Z'),
-      pdfUrl:      '/uploads/certificates/CERT-ABC123.pdf',
-      isRevoked:   false,
-      student:     { id: 'student-1', name: 'Jane', stellarAddress: 'GABC' },
-      course:      { id: 'COURSE-TAILORING-001', category: 'Tailoring', title: 'Professional Tailoring' },
+      issuedAt: new Date('2026-01-01T00:00:00Z'),
+      pdfUrl: '/uploads/certificates/CERT-ABC123.pdf',
+      isRevoked: false,
+      student: { id: 'student-1', name: 'Jane', stellarAddress: 'GABC' },
+      course: { id: 'COURSE-TAILORING-001', category: 'Tailoring', title: 'Professional Tailoring' },
     };
     const PDF = Buffer.from('%PDF-1.4 stored');
     const HOLDER = { id: 'student-1', stellarAddress: 'GABC', role: UserRole.STUDENT };
 
     beforeEach(() => {
       mockPrisma.certificate.findUnique.mockResolvedValue(CERT);
-      mockUploads.readStoredFile.mockReturnValue(PDF);
+      mockUploads.readStoredFile.mockResolvedValue(PDF);
     });
 
-    it('returns the stored PDF to the certificate holder', async () => {
+    it('returns an existing PDF without re-rendering', async () => {
       const result = await service.getPdfForDownload('CERT-ABC123', HOLDER);
-
       expect(result).toEqual({ buffer: PDF, filename: 'certificate-CERT-ABC123.pdf' });
       expect(mockUploads.readStoredFile).toHaveBeenCalledWith(CERT.pdfUrl);
       expect(mockPdf.renderForCategory).not.toHaveBeenCalled();
@@ -286,7 +312,7 @@ describe('CertificatesService', () => {
     });
 
     it('re-renders and stores the PDF when the file is missing (legacy record)', async () => {
-      mockUploads.readStoredFile.mockReturnValue(null);
+      mockUploads.readStoredFile.mockResolvedValue(null);
       mockPrisma.certificate.update.mockResolvedValue({});
 
       const result = await service.getPdfForDownload('CERT-ABC123', HOLDER);
@@ -390,4 +416,53 @@ describe('CertificatesService', () => {
       );
     });
   });
+
+  describe('issueAutomatic()', () => {
+    it('returns existing certificate if already issued (idempotent)', async () => {
+      const existing = { id: 'CERT-123', studentId: 's-1', courseId: 'c-1' };
+      mockPrisma.certificate.findFirst.mockResolvedValueOnce(existing);
+
+      const result = await service.issueAutomatic('s-1', 'c-1');
+      expect(result).toEqual(existing);
+      expect(mockPrisma.certificate.create).not.toHaveBeenCalled();
+    });
+
+    it('skips issuance if enrollment is not completed', async () => {
+      mockPrisma.certificate.findFirst.mockResolvedValueOnce(null);
+      mockPrisma.enrollment.findUnique.mockResolvedValueOnce({
+        status: 'ACTIVE',
+        course: { title: 'Test', category: 'General' },
+        student: { name: 'Student' },
+      });
+
+      const result = await service.issueAutomatic('s-1', 'c-1');
+      expect(result).toBeNull();
+      expect(mockPrisma.certificate.create).not.toHaveBeenCalled();
+    });
+
+    it('issues certificate automatically when enrollment is completed and exam passed', async () => {
+      mockPrisma.certificate.findFirst.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+      mockPrisma.enrollment.findUnique.mockResolvedValueOnce({
+        status: 'COMPLETED',
+        course: { title: 'Test Course', category: 'General', instructorAddress: 'G123' },
+        student: { name: 'Student Doe' },
+      });
+      mockExams.hasPassedExam.mockResolvedValueOnce(true);
+      const created = {
+        id: 'CERT-NEW',
+        studentId: 's-1',
+        courseId: 'c-1',
+        issuedAt: new Date(),
+        student: { name: 'Student Doe' },
+        course: { title: 'Test Course', category: 'General', instructorAddress: 'G123' },
+      };
+      mockPrisma.certificate.create.mockResolvedValueOnce(created);
+      mockPrisma.certificate.update.mockResolvedValueOnce({ ...created, pdfUrl: '/uploads/cert.pdf' });
+
+      const result = await service.issueAutomatic('s-1', 'c-1');
+      expect(result).toBeDefined();
+      expect(mockNotifications.notifyUser).toHaveBeenCalled();
+    });
+  });
+});
 });

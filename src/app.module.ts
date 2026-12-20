@@ -1,7 +1,6 @@
-import { Module, NestModule, MiddlewareConsumer } from '@nestjs/common';
+import { Module, NestModule, MiddlewareConsumer, RequestMethod } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { ConfigModule, ConfigService } from '@nestjs/config';
-import { ThrottlerModule } from '@nestjs/throttler';
 import { ScheduleModule } from '@nestjs/schedule';
 import { TerminusModule } from '@nestjs/terminus';
 
@@ -9,10 +8,16 @@ import { PrismaModule }  from './common/prisma/prisma.module';
 import { StellarModule } from './common/stellar/stellar.module';
 import { CacheModule }   from './common/cache/cache.module';
 import { QueueModule }   from './common/queue/queue.module';
+import { RedisRateLimitModule } from './common/redis-rate-limit/redis-rate-limit.module';
+import { AuthUserCacheModule } from './common/auth-user/auth-user-cache.module';
+import { SchedulingModule } from './common/scheduling/scheduling.module';
 import { RateLimitMiddleware } from './common/middleware/rate-limit.middleware';
 import { WebhookSignatureMiddleware } from './common/middleware/webhook-signature.middleware';
 import { RoleThrottlerGuard } from './common/guards/role-throttler.guard';
+import { validate, AppConfigModule } from './common/config';
+import { LoggerModule } from './common/logging/logger.module';
 
+import { AuthCleanupModule } from './modules/auth/auth-cleanup.module';
 import { AuthModule }         from './modules/auth/auth.module';
 import { UsersModule }        from './modules/users/users.module';
 import { CoursesModule }      from './modules/courses/courses.module';
@@ -31,6 +36,9 @@ import { PayoutsModule }      from './modules/payouts/payouts.module';
 import { ReportsModule }      from './modules/reports/reports.module';
 import { ReviewsModule }      from './modules/reviews/reviews.module';
 import { AdminModule }        from './modules/admin/admin.module';
+// Issue #459 — ModerationModule is the single registered reporting/moderation
+// workflow and queue. The legacy abuse-report endpoints (ReportsController)
+// have been removed/redirected to /moderation/flags.
 import { ModerationModule }   from './modules/moderation/moderation.module';
 import { GamificationModule } from './modules/gamification/gamification.module';
 import { SearchModule } from './modules/search/search.module';
@@ -45,21 +53,21 @@ import { WishlistModule } from './modules/wishlist/wishlist.module';
 import { BadgesModule } from './modules/badges/badges.module';
 import { PrivacyModule } from './modules/privacy/privacy.module';
 import { QuestionsModule } from './modules/lessons/questions.module';
+import { CouponsModule }      from './modules/coupons/coupons.module';
+import { BundlesModule }      from './modules/bundles/bundles.module';
+import { DisputesModule }     from './modules/disputes/disputes.module';
+import { FeatureFlagsModule } from './modules/feature-flags/feature-flags.module';
+import { CronMonitorModule }  from './modules/cron-monitor/cron-monitor.module';
 
 @Module({
   imports: [
-    ConfigModule.forRoot({ isGlobal: true, envFilePath: '.env' }),
-
-    ThrottlerModule.forRootAsync({
-      imports: [ConfigModule],
-      inject: [ConfigService],
-      useFactory: (config: ConfigService) => [
-        {
-          ttl:   config.get<number>('THROTTLE_TTL', 60) * 1000,
-          limit: config.get<number>('THROTTLE_LIMIT', 100),
-        },
-      ],
+    ConfigModule.forRoot({
+      isGlobal: true,
+      envFilePath: ['.env.local', '.env'],
+      validate,
     }),
+    AppConfigModule,
+    LoggerModule,
 
     ScheduleModule.forRoot(),
     TerminusModule,
@@ -67,8 +75,12 @@ import { QuestionsModule } from './modules/lessons/questions.module';
     StellarModule,
     CacheModule,
     QueueModule,
+    RedisRateLimitModule,
+    AuthUserCacheModule,
+    SchedulingModule,
 
     AuthModule,
+    AuthCleanupModule,
     UsersModule,
     CoursesModule,
     LessonsModule,
@@ -83,6 +95,8 @@ import { QuestionsModule } from './modules/lessons/questions.module';
     ExamsModule,
     LiveSessionsModule,
     PayoutsModule,
+    // Issue #459 — ReportsModule is retained only for the unrelated
+    // analytics/report controllers; abuse reporting lives in ModerationModule.
     ReportsModule,
     ReviewsModule,
     AdminModule,
@@ -100,6 +114,11 @@ import { QuestionsModule } from './modules/lessons/questions.module';
     BadgesModule,
     PrivacyModule,
     QuestionsModule,
+    CouponsModule,
+    BundlesModule,
+    DisputesModule,
+    FeatureFlagsModule,
+    CronMonitorModule,
   ],
   providers: [
     // Issue #72 — role-based throttling runs before every route's own guards
@@ -112,11 +131,12 @@ export class AppModule implements NestModule {
     consumer.apply(RateLimitMiddleware).forRoutes('*');
 
     // Webhook HMAC-SHA256 signature verification.
-    // Applied only to /webhooks/* routes so legitimate API traffic is unaffected.
-    // Add .exclude({ path: 'webhooks/ping', method: RequestMethod.GET }) for
-    // unsigned health-check endpoints from specific providers.
+    // Exclusions are registered here (guards run after middleware, so a skip
+    // decorator cannot bypass verification). Also mirrored in
+    // WEBHOOK_SIGNATURE_EXCLUDE_PATHS (default webhooks/ping).
     consumer
       .apply(WebhookSignatureMiddleware)
+      .exclude({ path: 'webhooks/ping', method: RequestMethod.ALL })
       .forRoutes('webhooks');
   }
 }

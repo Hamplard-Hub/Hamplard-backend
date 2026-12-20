@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import * as crypto from 'crypto';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { SmsStatus, SmsTemplateKey } from '@prisma/client';
 
@@ -49,17 +50,23 @@ interface DeliveryCallbackPayload {
 @Injectable()
 export class SmsService {
   private readonly logger = new Logger(SmsService.name);
-  private readonly gateway: any;
+  private readonly gateway: any = null;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
   ) {
-    const africastalking = require('africastalking')({
-      apiKey: this.config.get('AFRICASTALKING_API_KEY'),
-      username: this.config.get('AFRICASTALKING_USERNAME', 'sandbox'),
-    });
-    this.gateway = africastalking.SMS;
+    const apiKey = this.config.get<string>('AFRICASTALKING_API_KEY');
+    const username = this.config.get<string>('AFRICASTALKING_USERNAME', 'sandbox');
+
+    if (!apiKey) {
+      this.logger.warn(
+        "Africa's Talking credentials not configured. SMS sending will be disabled.",
+      );
+    } else {
+      const africastalking = require('africastalking')({ apiKey, username });
+      this.gateway = africastalking.SMS;
+    }
   }
 
   /** Validates and normalizes a phone number against country-specific formats, returning it in E.164 form. */
@@ -111,6 +118,14 @@ export class SmsService {
       },
     });
 
+    if (!this.gateway) {
+      this.logger.warn(`SMS gateway not configured — message ${smsMessage.id} not sent`);
+      return this.prisma.smsMessage.update({
+        where: { id: smsMessage.id },
+        data: { status: SmsStatus.FAILED, failureReason: 'SMS gateway not configured' },
+      });
+    }
+
     try {
       const response = await this.gateway.send({
         to: [normalizedPhone],
@@ -142,6 +157,35 @@ export class SmsService {
 
   async getDeliveryStatus(messageId: string) {
     return this.prisma.smsMessage.findUnique({ where: { id: messageId } });
+  }
+
+  /**
+   * Verify HMAC signature of the incoming webhook callback request against SMS_WEBHOOK_SECRET.
+   */
+  verifyWebhookSignature(signature: string | undefined, payload: any): boolean {
+    const secret = this.config.get<string>('SMS_WEBHOOK_SECRET');
+    if (!secret || !signature) {
+      return false;
+    }
+
+    try {
+      const dataToSign = typeof payload === 'string' ? payload : JSON.stringify(payload);
+      const expectedSignature = crypto
+        .createHmac('sha256', secret)
+        .update(dataToSign)
+        .digest('hex');
+
+      const expectedBuf = Buffer.from(expectedSignature, 'utf8');
+      const sigBuf = Buffer.from(signature, 'utf8');
+
+      if (expectedBuf.length !== sigBuf.length) {
+        return false;
+      }
+
+      return crypto.timingSafeEqual(expectedBuf, sigBuf);
+    } catch {
+      return false;
+    }
   }
 
   /** Invoked by the SMS gateway's delivery report (DLR) webhook to update final delivery status. */

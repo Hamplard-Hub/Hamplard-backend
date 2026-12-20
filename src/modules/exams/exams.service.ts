@@ -5,16 +5,28 @@ import {
   BadRequestException,
   Logger,
 } from '@nestjs/common';
+import { ModuleRef } from '@nestjs/core';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { CertificatesService } from '../certificates/certificates.service';
 import { CreateExamDto } from './dto/create-exam.dto';
 import { SubmitExamDto } from './dto/submit-exam.dto';
-import { UserRole } from '@prisma/client';
+import { EnrollmentStatus, Prisma, UserRole } from '@prisma/client';
+
+/** Authenticated caller requesting an exam. */
+export interface ExamViewer {
+  id: string;
+  stellarAddress?: string | null;
+  role: UserRole;
+}
 
 @Injectable()
 export class ExamsService {
   private readonly logger = new Logger(ExamsService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly moduleRef: ModuleRef,
+  ) {}
 
   /**
    * Create or update exam for a course (instructor operation).
@@ -63,16 +75,50 @@ export class ExamsService {
   }
 
   /**
-   * Get exam by courseId or examId.
+   * Get exam by courseId (issue #235).
+   * Course owner / ADMIN get the full answer key; everyone else must be
+   * enrolled and receives questions without correctAnswer/explanation.
    */
-  async getExamByCourse(courseId: string) {
+  async getExamByCourse(courseId: string, user: ExamViewer) {
     const exam = await this.prisma.exam.findUnique({
       where: { courseId },
+      include: { course: { select: { instructorAddress: true } } },
     });
     if (!exam) {
       throw new NotFoundException('Exam not found for this course');
     }
-    return exam;
+
+    const { course, ...examData } = exam;
+    const isAdmin = user.role === UserRole.ADMIN;
+    const isOwner =
+      (!!user.stellarAddress && course?.instructorAddress === user.stellarAddress) ||
+      course?.instructorAddress === user.id;
+
+    if (isAdmin || isOwner) {
+      return examData;
+    }
+
+    const enrollment = await this.prisma.enrollment.findUnique({
+      where: { studentId_courseId: { studentId: user.id, courseId } },
+      select: { status: true },
+    });
+    if (!enrollment || enrollment.status === EnrollmentStatus.REFUNDED) {
+      throw new ForbiddenException('You must be enrolled in this course to view its exam');
+    }
+
+    return { ...examData, questions: this.sanitizeQuestions(examData.questions) };
+  }
+
+  /** Removes answer-key fields from the stored exam questions JSON. */
+  private sanitizeQuestions(questions: Prisma.JsonValue): Prisma.JsonValue {
+    if (!Array.isArray(questions)) return [];
+    return questions.map((q) => {
+      if (!q || typeof q !== 'object' || Array.isArray(q)) return q;
+      const sanitized = { ...(q as Prisma.JsonObject) };
+      delete sanitized.correctAnswer;
+      delete sanitized.explanation;
+      return sanitized;
+    });
   }
 
   async getExamById(examId: string) {
@@ -87,12 +133,17 @@ export class ExamsService {
 
   /**
    * Check if a student is eligible to take the exam.
+   * `db` lets submitExam run the check inside its locked transaction.
    */
-  async checkEligibility(studentId: string, examId: string) {
+  async checkEligibility(
+    studentId: string,
+    examId: string,
+    db: Prisma.TransactionClient = this.prisma,
+  ) {
     const exam = await this.getExamById(examId);
 
     // Verify course enrollment & completion progress
-    const enrollment = await this.prisma.enrollment.findUnique({
+    const enrollment = await db.enrollment.findUnique({
       where: {
         studentId_courseId: {
           studentId,
@@ -116,7 +167,7 @@ export class ExamsService {
     }
 
     // Check last attempt and retake cooldown
-    const lastAttempt = await this.prisma.examAttempt.findFirst({
+    const lastAttempt = await db.examAttempt.findFirst({
       where: { examId, studentId },
       orderBy: { attemptedAt: 'desc' },
     });
@@ -155,7 +206,42 @@ export class ExamsService {
    * Submit an exam attempt, validate passing score, and track history.
    */
   async submitExam(studentId: string, examId: string, dto: SubmitExamDto) {
-    const eligibility = await this.checkEligibility(studentId, examId);
+    const result = await this.prisma.$transaction(async (tx) => {
+      // Serialise submissions per student and exam: a parallel request waits here,
+      // then sees the attempt recorded by the first one and hits the cooldown.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${studentId}::text), hashtext(${examId}::text))`;
+      return this.recordAttempt(tx, studentId, examId, dto);
+    });
+
+    if (result.passed) {
+      try {
+        const certificatesService = this.moduleRef.get(CertificatesService, { strict: false });
+        if (certificatesService) {
+          const exam = await this.prisma.exam.findUnique({ where: { id: examId } });
+          if (exam) {
+            const enrollment = await this.prisma.enrollment.findUnique({
+              where: { studentId_courseId: { studentId, courseId: exam.courseId } },
+            });
+            if (enrollment && enrollment.status === 'COMPLETED') {
+              await certificatesService.issueAutomatic(studentId, exam.courseId);
+            }
+          }
+        }
+      } catch (err: any) {
+        this.logger.warn(`Could not automatically issue certificate on exam pass: ${err.message}`);
+      }
+    }
+
+    return result;
+  }
+
+  private async recordAttempt(
+    tx: Prisma.TransactionClient,
+    studentId: string,
+    examId: string,
+    dto: SubmitExamDto,
+  ) {
+    const eligibility = await this.checkEligibility(studentId, examId, tx);
     if (!eligibility.eligible) {
       throw new ForbiddenException(eligibility.reason);
     }
@@ -175,17 +261,17 @@ export class ExamsService {
       totalPoints += qPoints;
       const studentAnswer = dto.answers[q.id];
 
-      if (studentAnswer !== undefined && studentAnswer !== null) {
-        const correctAnswers = Array.isArray(q.correctAnswer)
-          ? q.correctAnswer
-          : [q.correctAnswer];
-        const answersProvided = Array.isArray(studentAnswer)
-          ? studentAnswer
-          : [studentAnswer];
+      if (studentAnswer !== undefined && studentAnswer !== null && q.correctAnswer != null) {
+        // Compare as trimmed strings and as sets, so "1" matches 1 and the
+        // order of a multi-select answer doesn't matter.
+        const toSet = (v: unknown) =>
+          new Set((Array.isArray(v) ? v : [v]).map((a) => String(a).trim()));
+        const correctAnswers = toSet(q.correctAnswer);
+        const answersProvided = toSet(studentAnswer);
 
         const isCorrect =
-          correctAnswers.length === answersProvided.length &&
-          correctAnswers.every((val) => answersProvided.includes(val));
+          correctAnswers.size === answersProvided.size &&
+          [...correctAnswers].every((val) => answersProvided.has(val));
 
         if (isCorrect) {
           earnedPoints += qPoints;
@@ -196,7 +282,7 @@ export class ExamsService {
     const scorePercentage = Math.round((earnedPoints / (totalPoints || 1)) * 100);
     const passed = scorePercentage >= exam.passingScore;
 
-    const attempt = await this.prisma.examAttempt.create({
+    const attempt = await tx.examAttempt.create({
       data: {
         examId,
         studentId,

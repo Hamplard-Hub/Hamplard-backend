@@ -3,6 +3,7 @@ import {
   Logger,
   NotFoundException,
   BadRequestException,
+  ConflictException,
 } from '@nestjs/common';
 import { CourseStatus } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
@@ -28,6 +29,14 @@ export class WishlistService {
     });
     if (!course) {
       throw new NotFoundException(`Course ${courseId} not found or not active`);
+    }
+
+    const enrollment = await this.prisma.enrollment.findFirst({
+      where: { studentId, courseId },
+      select: { id: true },
+    });
+    if (enrollment) {
+      throw new ConflictException('Course is already owned by this student');
     }
 
     const existing = await this.prisma.wishlistItem.findUnique({

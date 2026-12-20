@@ -3,10 +3,15 @@ import {
   Query, UseGuards, UseInterceptors, HttpCode, HttpStatus,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth, ApiQuery } from '@nestjs/swagger';
-import { CoursesService } from './courses.service';
+import { CoursesService, CourseActor } from './courses.service';
+import { AnnouncementsService } from './announcements.service';
 import { CreateCourseDto } from './dto/create-course.dto';
 import { UpdateCourseDto } from './dto/update-course.dto';
 import { SetPrerequisitesDto } from './dto/set-prerequisites.dto';
+import { SubmitCourseDto } from './dto/submit-course.dto';
+import { CreateAnnouncementDto } from './dto/create-announcement.dto';
+import { ChangeCourseStatusDto } from './dto/change-course-status.dto';
+import { RejectCourseDto } from './dto/reject-course.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../../common/guards/roles.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -15,10 +20,16 @@ import { CourseStatus, UserRole } from '@prisma/client';
 import { Cacheable } from '../../common/cache/cache.decorator';
 import { HttpCacheInterceptor } from '../../common/cache/cache.interceptor';
 
+import { QueryCoursesDto } from './dto/query-courses.dto';
+import { PaginationQueryDto } from '../../common/dto/pagination.dto';
+
 @ApiTags('courses')
 @Controller('courses')
 export class CoursesController {
-  constructor(private readonly coursesService: CoursesService) {}
+  constructor(
+    private readonly coursesService: CoursesService,
+    private readonly announcementsService: AnnouncementsService,
+  ) {}
 
   // -------------------------------------------------------
   // PUBLIC ROUTES — no auth needed for browsing
@@ -28,20 +39,13 @@ export class CoursesController {
   @UseInterceptors(HttpCacheInterceptor)
   @Cacheable('courses:list', 60)
   @ApiOperation({ summary: 'Browse active courses with filters' })
-  @ApiQuery({ name: 'category', required: false })
-  @ApiQuery({ name: 'level',    required: false })
-  @ApiQuery({ name: 'search',   required: false })
-  @ApiQuery({ name: 'page',     required: false, type: Number })
-  @ApiQuery({ name: 'limit',    required: false, type: Number })
-  findAll(
-    @Query('category') category?: string,
-    @Query('level')    level?: string,
-    @Query('search')   search?: string,
-    @Query('page')     page?: number,
-    @Query('limit')    limit?: number,
-  ) {
+  findAll(@Query() query: QueryCoursesDto) {
     return this.coursesService.findAll({
-      category, level, search, page, limit,
+      category: query.category,
+      level: query.level,
+      search: query.search,
+      page: query.page,
+      limit: query.limit,
       status: CourseStatus.ACTIVE,
     });
   }
@@ -65,7 +69,10 @@ export class CoursesController {
   }
 
   @Get(':id/checkout')
-  @ApiOperation({ summary: 'Get platform fee + regional tax breakdown for checkout' })
+  @ApiOperation({
+    summary: 'Get platform fee + regional tax breakdown for checkout',
+    description: 'Only ACTIVE courses; any other status returns 404 (issue #441).',
+  })
   @ApiQuery({ name: 'region', required: false, description: 'Region code for tax lookup, e.g. NG, US, GB, EU' })
   getCheckoutBreakdown(@Param('id') id: string, @Query('region') region?: string) {
     return this.coursesService.getCheckoutBreakdown(id, region);
@@ -96,10 +103,10 @@ export class CoursesController {
   @ApiOperation({ summary: 'Update course details (instructor)' })
   update(
     @Param('id') id: string,
-    @CurrentUser('id') userId: string,
+    @CurrentUser() user: CourseActor,
     @Body() dto: UpdateCourseDto,
   ) {
-    return this.coursesService.update(id, userId, dto);
+    return this.coursesService.update(id, user, dto);
   }
 
   @Post(':id/submit')
@@ -110,10 +117,30 @@ export class CoursesController {
   @ApiOperation({ summary: 'Submit course for admin review (after on-chain registration)' })
   submitForReview(
     @Param('id') id: string,
-    @CurrentUser('id') userId: string,
-    @Body() body: { txHash?: string },
+    @CurrentUser() user: CourseActor,
+    @Body() dto: SubmitCourseDto,
   ) {
-    return this.coursesService.submitForReview(id, userId, body.txHash);
+    return this.coursesService.submitForReview(id, user, dto.txHash);
+  }
+
+  @Patch(':id/status')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.INSTRUCTOR, UserRole.ADMIN)
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Pause, republish or archive a course (owner or admin)',
+    description:
+      'PAUSED/ARCHIVED courses are removed from the catalog and search but stay ' +
+      'accessible to already-enrolled students. Only admins may restore an ARCHIVED ' +
+      'course (to PAUSED) or republish a course that was never approved.',
+  })
+  changeStatus(
+    @Param('id') id: string,
+    @CurrentUser() user: CourseActor,
+    @Body() dto: ChangeCourseStatusDto,
+  ) {
+    return this.coursesService.changeStatus(id, user, dto.status, dto.reason);
   }
 
   // --------------------------------------------------------
@@ -124,9 +151,17 @@ export class CoursesController {
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(UserRole.ADMIN)
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'List all pending courses awaiting approval' })
-  getPending() {
-    return this.coursesService.findAll({ status: CourseStatus.PENDING });
+  @ApiOperation({
+    summary: 'List pending courses awaiting approval (paginated, oldest first)',
+    description: 'Issue #445 — accepts `page`/`limit`; response includes pagination `meta`.',
+  })
+  getPending(@Query() pagination: PaginationQueryDto) {
+    return this.coursesService.findAll({
+      status: CourseStatus.PENDING,
+      page: pagination.page,
+      limit: pagination.limit,
+      sortOrder: 'asc',
+    });
   }
 
   @Post(':id/approve')
@@ -148,9 +183,9 @@ export class CoursesController {
   reject(
     @Param('id') id: string,
     @CurrentUser('id') adminId: string,
-    @Body() body: { reason: string },
+    @Body() dto: RejectCourseDto,
   ) {
-    return this.coursesService.reject(id, adminId, body.reason);
+    return this.coursesService.reject(id, adminId, dto.reason);
   }
 
   // -------------------------------------------------------
@@ -178,8 +213,12 @@ export class CoursesController {
       '(empty array clears them). Rejects self-references and any configuration ' +
       'that would create a circular prerequisite chain (409).',
   })
-  setPrerequisites(@Param('id') id: string, @Body() dto: SetPrerequisitesDto) {
-    return this.coursesService.setPrerequisites(id, dto);
+  setPrerequisites(
+    @Param('id') id: string,
+    @CurrentUser() user: CourseActor,
+    @Body() dto: SetPrerequisitesDto,
+  ) {
+    return this.coursesService.setPrerequisites(id, user, dto);
   }
 
   @Delete(':id/prerequisites/:prerequisiteId')
@@ -191,7 +230,74 @@ export class CoursesController {
   removePrerequisite(
     @Param('id') id: string,
     @Param('prerequisiteId') prerequisiteId: string,
+    @CurrentUser() user: CourseActor,
   ) {
-    return this.coursesService.removePrerequisite(id, prerequisiteId);
+    return this.coursesService.removePrerequisite(id, user, prerequisiteId);
+  }
+
+  // -------------------------------------------------------
+  // STUDENT ROSTER (issue #498)
+  // -------------------------------------------------------
+
+  @Get(':id/students')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.INSTRUCTOR, UserRole.ADMIN)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Get paginated student roster for a course (owner or admin only)',
+    description: 'Lists enrolled students with progress and last activity without exposing email/phone.',
+  })
+  getStudents(
+    @Param('id') id: string,
+    @CurrentUser() user: CourseActor,
+    @Query() pagination: PaginationQueryDto,
+  ) {
+    return this.coursesService.getStudentRoster(id, user, pagination.page, pagination.limit);
+  }
+
+  // -------------------------------------------------------
+  // ANNOUNCEMENTS (issue #362)
+  // -------------------------------------------------------
+
+  @Post(':id/announcements')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.INSTRUCTOR, UserRole.ADMIN)
+  @HttpCode(HttpStatus.CREATED)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Post an announcement to all enrolled students in a course',
+    description: 'Instructor or admin creates an announcement. Notifications are queued for all enrolled students.',
+  })
+  createAnnouncement(
+    @Param('id') courseId: string,
+    @CurrentUser() user: CourseActor,
+    @Body() dto: CreateAnnouncementDto,
+  ) {
+    return this.announcementsService.createAnnouncement(courseId, user, dto);
+  }
+
+  @Get(':id/announcements')
+  @UseGuards(OptionalJwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Get announcements for a course',
+    description: 'Enrolled students and course owner/admin can retrieve announcements.',
+  })
+  @ApiQuery({ name: 'page', required: false, type: Number, description: 'Page number (default: 1)' })
+  @ApiQuery({ name: 'limit', required: false, type: Number, description: 'Items per page (default: 20)' })
+  getAnnouncements(
+    @Param('id') courseId: string,
+    @CurrentUser('id') userId?: string,
+    @CurrentUser('role') userRole?: string,
+    @Query('page') page: string = '1',
+    @Query('limit') limit: string = '20',
+  ) {
+    return this.announcementsService.getAnnouncementsForCourse(
+      courseId,
+      parseInt(page, 10),
+      parseInt(limit, 10),
+      userId,
+      userRole,
+    );
   }
 }

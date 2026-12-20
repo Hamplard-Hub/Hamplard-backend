@@ -17,7 +17,36 @@ describe('CdnService', () => {
     CDN_SIGNED_URL_TTL_SECONDS: 3600,
   };
 
+  let mockPrisma: any;
+  let records: any[];
+
   beforeEach(async () => {
+    records = [];
+    mockPrisma = {
+      cdnInvalidationRequest: {
+        create: jest.fn().mockImplementation(({ data }) => {
+          const rec = { ...data };
+          records.push(rec);
+          return Promise.resolve(rec);
+        }),
+        update: jest.fn().mockImplementation(({ where, data }) => {
+          const idx = records.findIndex((r) => r.id === where.id);
+          if (idx !== -1) {
+            records[idx] = { ...records[idx], ...data };
+            return Promise.resolve(records[idx]);
+          }
+          return Promise.resolve(data);
+        }),
+        findUnique: jest.fn().mockImplementation(({ where }) => {
+          const rec = records.find((r) => r.id === where.id);
+          return Promise.resolve(rec || null);
+        }),
+        findMany: jest.fn().mockImplementation(() => {
+          return Promise.resolve([...records].sort((a, b) => b.requestedAt.getTime() - a.requestedAt.getTime()));
+        }),
+      },
+    };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         CdnService,
@@ -28,6 +57,10 @@ describe('CdnService', () => {
               configMap[key] !== undefined ? configMap[key] : defaultValue,
             ),
           },
+        },
+        {
+          provide: require('../../common/prisma/prisma.service').PrismaService,
+          useValue: mockPrisma,
         },
       ],
     }).compile();
@@ -58,6 +91,47 @@ describe('CdnService', () => {
       expect(result.cdnUrl).toContain('&signature=');
       expect(result.visibility).toBe('private');
       expect(result.expiresAt).toBeDefined();
+    });
+
+    it('signs the origin fallback URL for private assets', () => {
+      const result = service.generateCdnUrl('/uploads/kyc/doc.pdf', {
+        visibility: 'private',
+      });
+
+      expect(result.fallbackUrl).toContain('http://localhost:3000/uploads/kyc/doc.pdf?expires=');
+      expect(result.fallbackUrl).toContain('&signature=');
+    });
+  });
+
+  describe('verifySignature()', () => {
+    it('accepts a signature issued for the same path', () => {
+      const { cdnUrl } = service.generateCdnUrl('/uploads/kyc/doc.pdf', {
+        visibility: 'private',
+      });
+      const url = new URL(cdnUrl);
+
+      const validation = service.verifySignature(
+        '/uploads/kyc/doc.pdf',
+        url.searchParams.get('expires'),
+        url.searchParams.get('signature'),
+      );
+      expect(validation.valid).toBe(true);
+    });
+
+    it('rejects missing parameters and mismatched paths', () => {
+      const { cdnUrl } = service.generateCdnUrl('/uploads/kyc/doc.pdf', {
+        visibility: 'private',
+      });
+      const url = new URL(cdnUrl);
+
+      expect(service.verifySignature('/uploads/kyc/doc.pdf').valid).toBe(false);
+      expect(
+        service.verifySignature(
+          '/uploads/kyc/other.pdf',
+          url.searchParams.get('expires'),
+          url.searchParams.get('signature'),
+        ).valid,
+      ).toBe(false);
     });
   });
 
@@ -117,15 +191,14 @@ describe('CdnService', () => {
         '/uploads/videos/a.mp4',
         '/uploads/thumbs/b.jpg',
       ]);
-      expect(service.getInvalidationRequest(request.id)).toEqual(request);
-      expect(service.listInvalidationRequests()).toHaveLength(1);
+      expect(await service.getInvalidationRequest(request.id)).toEqual(request);
+      expect(await service.listInvalidationRequests()).toHaveLength(1);
     });
 
     it('tracks failed invalidation when purge endpoint errors', async () => {
       configMap.CDN_PURGE_URL = 'https://cdn.hamplard.com/api/purge';
       mockedAxios.post.mockRejectedValueOnce(new Error('purge down'));
 
-      // Rebuild service so ConfigService sees purge URL
       const module: TestingModule = await Test.createTestingModule({
         providers: [
           CdnService,
@@ -136,6 +209,10 @@ describe('CdnService', () => {
                 configMap[key] !== undefined ? configMap[key] : defaultValue,
               ),
             },
+          },
+          {
+            provide: require('../../common/prisma/prisma.service').PrismaService,
+            useValue: mockPrisma,
           },
         ],
       }).compile();
@@ -176,6 +253,55 @@ describe('CdnService', () => {
         url: 'http://localhost:3000/uploads/v.mp4',
         source: 'origin',
       });
+    });
+  });
+
+  /** Issue #335 — lesson videos are served through short-lived signed URLs. */
+  describe('signLessonMediaUrl', () => {
+    const videoPath = '/uploads/courses/c1/lessons/l1/video.mp4';
+
+    it('signs a stored origin path with the short lesson TTL (default 300s)', () => {
+      const before = Math.floor(Date.now() / 1000);
+      const signed = service.signLessonMediaUrl(videoPath)!;
+
+      expect(signed.url).toMatch(/^https:\/\/cdn\.hamplard\.com\/uploads\/courses\/c1\/lessons\/l1\/video\.mp4\?expires=\d+&signature=[0-9a-f]+$/);
+      const expiresAtSec = Math.floor(new Date(signed.expiresAt!).getTime() / 1000);
+      expect(expiresAtSec).toBeGreaterThanOrEqual(before + 300);
+      expect(expiresAtSec).toBeLessThanOrEqual(before + 301);
+
+      const url = new URL(signed.url);
+      expect(
+        service.verifySignature(url.pathname, url.searchParams.get('expires'), url.searchParams.get('signature')).valid,
+      ).toBe(true);
+    });
+
+    it('signs our own CDN / origin URLs against the /uploads path', () => {
+      const signed = service.signLessonMediaUrl(`http://localhost:3000/api/v1${videoPath}`)!;
+      const url = new URL(signed.url);
+      expect(url.pathname).toBe(videoPath);
+      expect(service.verifySignature(videoPath, url.searchParams.get('expires'), url.searchParams.get('signature')).valid)
+        .toBe(true);
+    });
+
+    it('produces URLs that stop validating once they expire', () => {
+      jest.useFakeTimers();
+      try {
+        jest.setSystemTime(new Date('2026-11-24T10:00:00Z'));
+        const signed = service.signLessonMediaUrl(videoPath, 60)!;
+        jest.setSystemTime(new Date('2026-11-24T10:01:01Z'));
+        const result = service.validateSignedUrl(signed.url);
+        expect(result.valid).toBe(false);
+        expect(result.expired).toBe(true);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('returns external URLs unchanged and empty values as null', () => {
+      expect(service.signLessonMediaUrl('https://videos.example.com/x.mp4'))
+        .toEqual({ url: 'https://videos.example.com/x.mp4', expiresAt: null });
+      expect(service.signLessonMediaUrl(null)).toBeNull();
+      expect(service.signLessonMediaUrl('  ')).toBeNull();
     });
   });
 });

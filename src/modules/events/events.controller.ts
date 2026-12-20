@@ -1,9 +1,17 @@
-import { Controller, Get, Query, UseGuards } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Param,
+  Post,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { UserRole } from '@prisma/client';
 import { EventsService } from './events.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { Roles, RolesGuard } from '../../common/guards/roles.guard';
+import { QueryEventsDto } from './dto/query-events.dto';
 
 @ApiTags('events')
 @ApiBearerAuth()
@@ -15,11 +23,21 @@ export class EventsController {
   @Get()
   @Roles(UserRole.ADMIN)
   @ApiOperation({ summary: 'List on-chain events with optional course filter' })
-  findAll(
-    @Query('courseId') courseId?: string,
-    @Query('page') page?: number,
-    @Query('limit') limit?: number,
-  ) {
-    return this.eventsService.findAll(courseId, page, limit);
+  findAll(@Query() query: QueryEventsDto) {
+    return this.eventsService.findAll(query.courseId, query.page, query.limit);
+  }
+
+  @Get('dead-lettered')
+  @Roles(UserRole.ADMIN)
+  @ApiOperation({ summary: 'List chain events that exhausted automatic retries' })
+  findDeadLetterEvents(@Query() query: QueryEventsDto) {
+    return this.eventsService.findDeadLetterEvents(query.page, query.limit);
+  }
+
+  @Post(':id/retry')
+  @Roles(UserRole.ADMIN)
+  @ApiOperation({ summary: 'Retry a dead-lettered chain event' })
+  retryDeadLetterEvent(@Param('id') id: string) {
+    return this.eventsService.retryDeadLetterEvent(id);
   }
 }

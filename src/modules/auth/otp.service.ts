@@ -1,13 +1,17 @@
 import {
   Injectable,
   BadRequestException,
+  ConflictException,
   UnauthorizedException,
   Logger,
   HttpException,
   HttpStatus,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { randomInt, createHmac, timingSafeEqual } from 'crypto';
+import { RedisRateLimitService } from '../../common/redis-rate-limit/redis-rate-limit.service';
 
 export class TooManyRequestsException extends HttpException {
   constructor(message: string = 'Too Many Requests') {
@@ -25,63 +29,82 @@ const OTP_RATE_LIMIT_MAX_REQUESTS = 3; // max 3 OTP requests per minute per phon
 export class OtpService {
   private readonly logger = new Logger(OtpService.name);
   private readonly smsClient: any;
-  private readonly rateLimitMap = new Map<string, { count: number; resetAt: number }>();
+  private readonly hmacSecret: string;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
+    private readonly rl: RedisRateLimitService,
   ) {
     const username = this.config.get<string>('AFRICASTALKING_USERNAME');
     const apiKey = this.config.get<string>('AFRICASTALKING_API_KEY');
 
     if (!username || !apiKey) {
       this.logger.warn(
-        'Africa\'s Talking credentials not configured. SMS functionality will be disabled.',
+        "Africa's Talking credentials not configured. SMS functionality will be disabled.",
       );
     } else {
       this.smsClient = africastalking({ username, apiKey }).SMS;
     }
+
+    // OTP_HMAC_SECRET must be set in production. Fall back only in development.
+    this.hmacSecret =
+      this.config.get<string>('OTP_HMAC_SECRET') ??
+      this.config.get<string>('JWT_SECRET') ??
+      'dev-only-fallback-secret';
   }
 
   /**
-   * Generate a random 6-digit OTP
+   * Generate a cryptographically secure 6-digit OTP using crypto.randomInt.
    */
   private generateOtp(): string {
-    return Math.floor(100000 + Math.random() * 900000).toString();
+    // randomInt(min, max) returns an integer in [min, max)
+    return randomInt(100_000, 1_000_000).toString();
   }
 
   /**
-   * Check rate limiting for OTP requests
+   * Derive an HMAC-SHA256 hash of the OTP code so it is never stored in plaintext.
    */
-  private checkRateLimit(phoneNumber: string): void {
-    const now = Date.now();
-    const record = this.rateLimitMap.get(phoneNumber);
+  private hashOtp(otp: string): string {
+    return createHmac('sha256', this.hmacSecret).update(otp).digest('hex');
+  }
 
-    if (!record || now > record.resetAt) {
-      // Reset or create new rate limit window
-      this.rateLimitMap.set(phoneNumber, {
-        count: 1,
-        resetAt: now + OTP_RATE_LIMIT_WINDOW_MS,
-      });
-      return;
-    }
+  /**
+   * Constant-time comparison of the submitted OTP against the stored HMAC hash.
+   */
+  private verifyOtpHash(submitted: string, storedHash: string): boolean {
+    const submittedHash = this.hashOtp(submitted);
+    const a = Buffer.from(submittedHash, 'hex');
+    const b = Buffer.from(storedHash, 'hex');
+    if (a.length !== b.length) return false;
+    return timingSafeEqual(a, b);
+  }
 
-    if (record.count >= OTP_RATE_LIMIT_MAX_REQUESTS) {
-      const remainingSeconds = Math.ceil((record.resetAt - now) / 1000);
+  /**
+   * Check rate limiting for OTP requests using a Redis fixed-window counter.
+   * Key: otp:rl:<phoneNumber>, TTL = OTP_RATE_LIMIT_WINDOW_MS / 1000.
+   */
+  private async checkRateLimit(phoneNumber: string): Promise<void> {
+    const windowSeconds = Math.ceil(OTP_RATE_LIMIT_WINDOW_MS / 1000);
+    const key = `otp:rl:${phoneNumber}`;
+
+    const { count, ttlSeconds } = await this.rl.fixedWindow(key, windowSeconds);
+
+    if (count > OTP_RATE_LIMIT_MAX_REQUESTS) {
       throw new TooManyRequestsException(
-        `Too many OTP requests. Please try again in ${remainingSeconds} seconds.`,
+        `Too many OTP requests. Please try again in ${ttlSeconds} seconds.`,
       );
     }
-
-    record.count += 1;
   }
 
   /**
-   * Send OTP to phone number via Africa's Talking SMS
+   * Send OTP to phone number via Africa's Talking SMS.
+   * The plaintext code is never written to the database; only an HMAC hash is stored.
+   * Outside NODE_ENV=development the code is also never written to logs.
    */
   async sendOtp(userId: string, phoneNumber: string, countryCode: string): Promise<void> {
     // Rate limit check
-    this.checkRateLimit(phoneNumber);
+    await this.checkRateLimit(phoneNumber);
 
     // Invalidate any existing unused OTPs for this user and phone
     await this.prisma.phoneOtp.updateMany({
@@ -95,27 +118,29 @@ export class OtpService {
       },
     });
 
-    // Generate new OTP
+    // Generate new OTP with crypto.randomInt (CSPRNG)
     const otp = this.generateOtp();
+    const otpHash = this.hashOtp(otp);
     const expiresAt = new Date(Date.now() + OTP_EXPIRY_MINUTES * 60 * 1000);
 
-    // Store OTP in database
+    // Store only the HMAC hash — never the plaintext code
     await this.prisma.phoneOtp.create({
       data: {
         userId,
         phoneNumber,
         countryCode,
-        otp,
+        otp: otpHash,
         expiresAt,
       },
     });
 
     // Send SMS
     if (!this.smsClient) {
-      this.logger.warn(`SMS client not configured. OTP for ${phoneNumber}: ${otp}`);
-      // In development, log the OTP (remove in production)
+      // Only reveal the OTP in development; never log it in other environments
       if (this.config.get<string>('NODE_ENV') === 'development') {
-        this.logger.log(`[DEV] OTP for ${phoneNumber}: ${otp}`);
+        this.logger.debug(`[DEV] SMS client not configured. OTP for ${phoneNumber}: ${otp}`);
+      } else {
+        this.logger.warn('SMS client not configured. OTP was generated but not delivered.');
       }
       return;
     }
@@ -138,7 +163,7 @@ export class OtpService {
   }
 
   /**
-   * Verify OTP submitted by user
+   * Verify OTP submitted by user using constant-time HMAC comparison.
    */
   async verifyOtp(userId: string, phoneNumber: string, otpCode: string): Promise<boolean> {
     // Find the most recent unused OTP for this user and phone
@@ -177,41 +202,95 @@ export class OtpService {
       );
     }
 
-    // Verify OTP
-    if (otpRecord.otp !== otpCode) {
-      // Increment attempt count
-      await this.prisma.phoneOtp.update({
-        where: { id: otpRecord.id },
-        data: {
-          attemptCount: otpRecord.attemptCount + 1,
-        },
-      });
+    // Reserve an attempt atomically before checking the submitted code.
+    const attempt = await this.prisma.phoneOtp.updateMany({
+      where: {
+        id: otpRecord.id,
+        isUsed: false,
+        attemptCount: { lt: OTP_MAX_ATTEMPTS },
+      },
+      data: { attemptCount: { increment: 1 } },
+    });
 
-      const remainingAttempts = OTP_MAX_ATTEMPTS - (otpRecord.attemptCount + 1);
+    if (attempt.count !== 1) {
+      await this.prisma.phoneOtp.updateMany({
+        where: {
+          id: otpRecord.id,
+          isUsed: false,
+          attemptCount: { gte: OTP_MAX_ATTEMPTS },
+        },
+        data: { isUsed: true },
+      });
       throw new UnauthorizedException(
-        `Invalid OTP. ${remainingAttempts} attempts remaining.`,
+        'Maximum verification attempts exceeded. Please request a new OTP.',
       );
     }
 
-    // OTP is valid - mark as used and verified
-    await this.prisma.phoneOtp.update({
-      where: { id: otpRecord.id },
-      data: {
-        isUsed: true,
-        verifiedAt: new Date(),
+    // Constant-time HMAC comparison — storedHash vs hash(submitted)
+    const isValid = this.verifyOtpHash(otpCode, otpRecord.otp);
+
+    if (!isValid) {
+      await this.prisma.phoneOtp.updateMany({
+        where: {
+          id: otpRecord.id,
+          isUsed: false,
+          attemptCount: { gte: OTP_MAX_ATTEMPTS },
+        },
+        data: { isUsed: true },
+      });
+      throw new UnauthorizedException(
+        'Invalid OTP.',
+      );
+    }
+
+    const verifiedOwner = await this.prisma.user.findFirst({
+      where: {
+        phoneNumber,
+        isPhoneVerified: true,
+        deletedAt: null,
+        deactivatedAt: null,
+        id: { not: userId },
       },
+      select: { id: true },
     });
 
-    // Update user's phone verification status
-    await this.prisma.user.update({
-      where: { id: userId },
-      data: {
-        phoneNumber,
-        phoneCountryCode: otpRecord.countryCode,
-        isPhoneVerified: true,
-        phoneVerifiedAt: new Date(),
-      },
-    });
+    if (verifiedOwner) {
+      throw new ConflictException('Phone number is already verified by another account.');
+    }
+
+    // The partial unique index also protects concurrent verifications. Keep the
+    // user update and OTP consumption atomic so a conflict leaves the OTP unused.
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        const verifiedAt = new Date();
+        await tx.user.update({
+          where: { id: userId },
+          data: {
+            phoneNumber,
+            phoneCountryCode: otpRecord.countryCode,
+            isPhoneVerified: true,
+            phoneVerifiedAt: verifiedAt,
+          },
+        });
+        await tx.phoneOtp.update({
+          where: { id: otpRecord.id },
+          data: { isUsed: true, verifiedAt },
+        });
+      });
+    } catch (error) {
+      const target = error instanceof Prisma.PrismaClientKnownRequestError
+        ? error.meta?.target
+        : undefined;
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002' &&
+        ((Array.isArray(target) && target.includes('phoneNumber')) ||
+          target === 'users_active_verified_phone_key')
+      ) {
+        throw new ConflictException('Phone number is already verified by another account.');
+      }
+      throw error;
+    }
 
     this.logger.log(`Phone ${phoneNumber} verified successfully for user ${userId}`);
     return true;

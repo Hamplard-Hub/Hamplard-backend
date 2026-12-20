@@ -182,13 +182,25 @@ export class QuestionsService {
 
   /**
    * Mark an answer as the best answer.
-   * Only the original question author or an admin can mark it.
+   * Only the course instructor or an admin can mark it.
    */
   async markBestAnswer(answerId: string, userId: string, userRole?: UserRole) {
     const answer = await this.prisma.answer.findUnique({
       where: { id: answerId },
       include: {
-        question: true,
+        question: {
+          include: {
+            lesson: {
+              include: {
+                module: {
+                  include: {
+                    course: { include: { instructor: true } },
+                  },
+                },
+              },
+            },
+          },
+        },
       },
     });
 
@@ -196,12 +208,15 @@ export class QuestionsService {
       throw new NotFoundException('Answer not found');
     }
 
-    const isAuthor = answer.question.authorId === userId;
+    const course = answer.question.lesson.module.course;
+    const isInstructor =
+      course.instructor?.id === userId ||
+      course.instructorAddress === userId;
     const isAdmin = userRole === UserRole.ADMIN;
 
-    if (!isAuthor && !isAdmin) {
+    if (!isInstructor && !isAdmin) {
       throw new ForbiddenException(
-        'Only the question author or an admin can mark an answer as the best answer',
+        'Only the course instructor or an admin can mark an answer as the best answer',
       );
     }
 

@@ -1,5 +1,7 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { isIP } from 'node:net';
+import { StellarNetwork } from '../config/env.validation';
 import {
   Networks,
   SorobanRpc,
@@ -12,6 +14,10 @@ import {
 } from '@stellar/stellar-sdk';
 
 export const CONTRACT_EVENT_PAGE_LIMIT = 100;
+
+function isStellarNetwork(value: string): value is StellarNetwork {
+  return Object.values(StellarNetwork).some((network) => network === value);
+}
 
 /**
  * StellarService
@@ -38,13 +44,58 @@ export class StellarService implements OnModuleInit {
   constructor(private readonly config: ConfigService) {}
 
   async onModuleInit() {
-    const rpcUrl     = this.config.get<string>('STELLAR_RPC_URL');
-    const networkName = this.config.get<string>('STELLAR_NETWORK', 'testnet');
+    const rpcUrl = this.config.get<string>('STELLAR_RPC_URL')?.trim();
+    const networkName = this.config.get<string>('STELLAR_NETWORK', StellarNetwork.Testnet);
+    const contractId = this.config.get<string>('HAMPLARD_CONTRACT_ID')?.trim();
 
-    this.rpcClient = new SorobanRpc.Server(rpcUrl, { allowHttp: true });
-    this.contractId = this.config.get<string>('HAMPLARD_CONTRACT_ID');
-    this.networkPassphrase =
-      networkName === 'mainnet' ? Networks.PUBLIC : Networks.TESTNET;
+    if (!isStellarNetwork(networkName)) {
+      throw new Error(
+        `Invalid STELLAR_NETWORK "${networkName}". Expected one of: ${Object.values(StellarNetwork).join(', ')}`,
+      );
+    }
+    if (!rpcUrl) {
+      throw new Error('STELLAR_RPC_URL is required');
+    }
+    if (!contractId) {
+      throw new Error('HAMPLARD_CONTRACT_ID is required');
+    }
+
+    let parsedRpcUrl: URL;
+    try {
+      parsedRpcUrl = new URL(rpcUrl);
+    } catch {
+      throw new Error(`STELLAR_RPC_URL must be a valid URL: "${rpcUrl}"`);
+    }
+    if (parsedRpcUrl.protocol !== 'http:' && parsedRpcUrl.protocol !== 'https:') {
+      throw new Error('STELLAR_RPC_URL must use HTTP or HTTPS');
+    }
+
+    const hostname = parsedRpcUrl.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
+    const isLocalhost =
+      hostname === 'localhost' ||
+      hostname.endsWith('.localhost') ||
+      hostname === '::1' ||
+      (isIP(hostname) === 4 && hostname.startsWith('127.'));
+    const isHttp = parsedRpcUrl.protocol === 'http:';
+
+    if (isHttp && networkName === StellarNetwork.Mainnet) {
+      throw new Error('HTTP RPC URLs are not allowed for the Stellar mainnet');
+    }
+
+    const allowHttp = networkName === StellarNetwork.Standalone || isLocalhost;
+    if (isHttp && !allowHttp) {
+      throw new Error('HTTP RPC URLs are only allowed for localhost or the standalone network');
+    }
+
+    this.rpcClient = new SorobanRpc.Server(rpcUrl, { allowHttp });
+    this.contractId = contractId;
+    const networkPassphrases: Record<StellarNetwork, string> = {
+      [StellarNetwork.Testnet]: Networks.TESTNET,
+      [StellarNetwork.Mainnet]: Networks.PUBLIC,
+      [StellarNetwork.Futurenet]: Networks.FUTURENET,
+      [StellarNetwork.Standalone]: Networks.STANDALONE,
+    };
+    this.networkPassphrase = networkPassphrases[networkName];
 
     this.logger.log(`Stellar connected to ${networkName} (${rpcUrl})`);
     this.logger.log(`Hamplard contract: ${this.contractId}`);
@@ -142,20 +193,32 @@ export class StellarService implements OnModuleInit {
   }
 
   /** Verify a certificate on-chain */
-  async verifyCertificateOnChain(certificateId: string): Promise<boolean> {
+  async verifyCertificateOnChain(
+    certificateId: string,
+  ): Promise<{ valid: boolean; error?: { code: string; message: string } }> {
     try {
       const { nativeToScVal } = await import('@stellar/stellar-sdk');
       const result = await this.simulateCall('verify_certificate', [
         nativeToScVal(certificateId, { type: 'string' }),
       ]);
-      return Boolean(result);
-    } catch { return false; }
+      return { valid: Boolean(result) };
+    } catch (error) {
+      this.logger.error(`verifyCertificateOnChain(${certificateId}) failed: ${error.message}`);
+      return {
+        valid: false,
+        error: {
+          code: error.code || 'UNKNOWN_ERROR',
+          message: error.message,
+        },
+      };
+    }
   }
 
   /**
    * Look up a submitted transaction by hash and report whether it succeeded.
-   * Used to confirm an admin-submitted refund (or other) transaction actually
-   * landed on-chain before the backend marks it as processed.
+   * Issue #249: Differentiates RPC errors from invalid hashes.
+   * Returns null only for NOT_FOUND (hash not found).
+   * Throws HttpException(503) for RPC errors (network down, timeouts).
    */
   async getTransactionStatus(
     txHash: string,
@@ -167,8 +230,170 @@ export class StellarService implements OnModuleInit {
         successful: result.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS,
       };
     } catch (error) {
-      this.logger.error(`getTransactionStatus(${txHash}) failed`, error.message);
-      return null;
+      // NOT_FOUND means the hash doesn't exist in the ledger
+      if (error.message?.includes('NOT_FOUND')) {
+        this.logger.warn(`Transaction ${txHash} not found on-chain`);
+        return null;
+      }
+      
+      // Any other error is treated as an RPC/network failure (throw 503)
+      this.logger.error(`getTransactionStatus(${txHash}) RPC error: ${error.message}`);
+      throw error;
+    }
+  }
+
+  /**
+   * Comprehensive enrollment transaction verification (issue #403).
+   * 
+   * Validates:
+   *  1. Transaction succeeded on-chain
+   *  2. Called the enroll method on Hamplard contract
+   *  3. Student address matches the caller
+   *  4. Course ID matches
+   *  5. Amount paid >= course price
+   * 
+   * Returns the verified on-chain data (student address, course ID, amount paid).
+   * Throws BadRequestException if validation fails.
+   */
+  async verifyEnrollmentTransaction(
+    txHash: string,
+    expectedContractId: string,
+    expectedStudentAddress: string,
+    expectedCourseId: string,
+    expectedMinAmount: number,
+  ): Promise<{
+    studentAddress: string;
+    courseId: string;
+    amountPaid: number;
+  }> {
+    try {
+      const result = await this.rpcClient.getTransaction(txHash);
+
+      // 1. Tx must have succeeded
+      if (result.status !== SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
+        this.logger.warn(`Enrollment tx ${txHash} status: ${result.status}`);
+        throw new Error(`Transaction did not succeed (status: ${result.status})`);
+      }
+
+      // Extract and validate contract events
+      if (!result.resultXdr) {
+        this.logger.warn(`Enrollment tx ${txHash} has no result XDR`);
+        throw new Error('Transaction has no result data');
+      }
+
+      // Fetch contract events from this transaction
+      const events = await this.rpcClient.getEvents({
+        startLedger: result.ledger,
+        filters: [{ type: 'contract', contractIds: [this.contractId] }],
+        limit: 100,
+      });
+
+      // Look for contract invocation event with enroll method call
+      let verifiedData: {
+        contractId: string;
+        method: string;
+        studentAddress: string;
+        courseId: string;
+        amountPaid: number;
+      } | null = null;
+
+      for (const event of events.events) {
+        const anyEvent = event as any;
+        if (anyEvent.type === 'contract') {
+          const eventData = anyEvent.event;
+          if (eventData.topics && eventData.data) {
+            try {
+              // Extract contract ID from event
+              const contractIdTopic = eventData.topics?.[0];
+              const methodTopic = eventData.topics?.[1];
+              
+              if (contractIdTopic) {
+                const contractIdFromEvent = scValToNative(contractIdTopic);
+                
+                // Verify contract ID matches
+                if (contractIdFromEvent !== expectedContractId) {
+                  this.logger.warn(
+                    `Transaction uses different contract (${contractIdFromEvent} vs ${expectedContractId})`,
+                  );
+                  continue;
+                }
+
+                const methodFromEvent = methodTopic ? scValToNative(methodTopic) : null;
+
+                // Verify method is 'enroll'
+                if (methodFromEvent !== 'enroll') {
+                  this.logger.warn(`Transaction method is ${methodFromEvent}, not 'enroll'`);
+                  continue;
+                }
+
+                // Extract enrollment parameters from event data
+                const parsed = scValToNative(eventData.data);
+
+                // Verify student address
+                if (parsed.student !== expectedStudentAddress) {
+                  this.logger.warn(
+                    `Transaction student (${parsed.student}) ` +
+                    `does not match caller (${expectedStudentAddress})`,
+                  );
+                  throw new Error('Student address mismatch: enrollment is for a different wallet');
+                }
+
+                // Verify course ID
+                if (parsed.courseId !== expectedCourseId) {
+                  this.logger.warn(
+                    `Transaction course (${parsed.courseId}) ` +
+                    `does not match expected (${expectedCourseId})`,
+                  );
+                  throw new Error('Course ID mismatch: transaction is for a different course');
+                }
+
+                const amountFromTx = Number(parsed.amount || '0');
+                
+                // Verify amount >= minimum (course price)
+                if (amountFromTx < expectedMinAmount) {
+                  this.logger.warn(
+                    `Transaction amount (${amountFromTx}) ` +
+                    `is less than course price (${expectedMinAmount})`,
+                  );
+                  throw new Error(
+                    `Insufficient payment: transaction amount (${amountFromTx}) ` +
+                    `is less than course price (${expectedMinAmount})`,
+                  );
+                }
+
+                verifiedData = {
+                  contractId: contractIdFromEvent,
+                  method: methodFromEvent,
+                  studentAddress: parsed.student,
+                  courseId: parsed.courseId,
+                  amountPaid: amountFromTx,
+                };
+                break;
+              }
+            } catch (err) {
+              this.logger.debug(`Failed to parse enrollment event: ${err.message}`);
+            }
+          }
+        }
+      }
+
+      if (!verifiedData) {
+        throw new Error('No valid enrollment event found in transaction');
+      }
+
+      this.logger.log(
+        `Enrollment transaction verified: student=${verifiedData.studentAddress} ` +
+        `course=${verifiedData.courseId} amount=${verifiedData.amountPaid}`,
+      );
+
+      return {
+        studentAddress: verifiedData.studentAddress,
+        courseId: verifiedData.courseId,
+        amountPaid: verifiedData.amountPaid,
+      };
+    } catch (error) {
+      this.logger.error(`verifyEnrollmentTransaction(${txHash}) failed: ${error.message}`);
+      throw error;
     }
   }
 
@@ -178,16 +403,63 @@ export class StellarService implements OnModuleInit {
 
   /** Convert stroops (i128 as string/bigint) to human-readable USDC */
   stroopsToUsdc(stroops: string | bigint, decimals = 2): string {
-    const v = BigInt(stroops);
-    const whole    = v / 10_000_000n;
-    const fraction = (v % 10_000_000n).toString().padStart(7, '0');
-    return parseFloat(`${whole}.${fraction}`).toFixed(decimals);
+    const raw = typeof stroops === 'bigint' ? stroops.toString() : stroops;
+    if (typeof raw !== 'string' || !/^[+-]?\d+$/.test(raw)) {
+      throw new TypeError('Stroops must be a base-10 integer');
+    }
+    if (!Number.isInteger(decimals) || decimals < 0 || decimals > 100) {
+      throw new RangeError('USDC decimal places must be an integer between 0 and 100');
+    }
+
+    const value = BigInt(raw);
+    const negative = value < 0n;
+    const absolute = negative ? -value : value;
+
+    if (decimals <= 7) {
+      const divisor = 10n ** BigInt(7 - decimals);
+      const rounded = (absolute + divisor / 2n) / divisor;
+      const scale = 10n ** BigInt(decimals);
+      const roundedWhole = rounded / scale;
+      const roundedFraction = (rounded % scale).toString().padStart(decimals, '0');
+      const formatted = decimals === 0 ? roundedWhole.toString() : `${roundedWhole}.${roundedFraction}`;
+      return negative && value !== 0n ? `-${formatted}` : formatted;
+    }
+
+    const whole = absolute / 10_000_000n;
+    const fraction = (absolute % 10_000_000n).toString().padStart(7, '0') + '0'.repeat(decimals - 7);
+    const formatted = `${whole}.${fraction}`;
+    return negative && value !== 0n ? `-${formatted}` : formatted;
   }
 
   /** Convert human-readable USDC to stroops bigint */
   usdcToStroops(usdc: string | number): bigint {
-    const [whole, fraction = ''] = String(usdc).split('.');
-    const padded = fraction.padEnd(7, '0').slice(0, 7);
-    return BigInt(whole) * 10_000_000n + BigInt(padded);
+    if (typeof usdc === 'number' && !Number.isFinite(usdc)) {
+      throw new TypeError('USDC amount must be a finite number');
+    }
+
+    let input = String(usdc).trim();
+    if (typeof usdc === 'number' && /[eE]/.test(input)) {
+      const scientific = input.match(/^([+-]?)(\d+)(?:\.(\d*))?[eE]([+-]?\d+)$/);
+      if (!scientific) throw new TypeError('USDC amount must be a decimal number');
+      const [, sign, whole, fraction = '', exponentText] = scientific;
+      const digits = whole + fraction;
+      const decimalPosition = whole.length + Number(exponentText);
+      if (decimalPosition <= 0) {
+        input = `${sign}0.${'0'.repeat(-decimalPosition)}${digits}`;
+      } else if (decimalPosition >= digits.length) {
+        input = `${sign}${digits}${'0'.repeat(decimalPosition - digits.length)}`;
+      } else {
+        input = `${sign}${digits.slice(0, decimalPosition)}.${digits.slice(decimalPosition)}`;
+      }
+    }
+
+    const match = input.match(/^([+-]?)(\d+)(?:\.(\d{0,7}))?$/);
+    if (!match) {
+      throw new TypeError('USDC amount must be a base-10 decimal with at most 7 fractional digits');
+    }
+
+    const [, sign, whole, fraction = ''] = match;
+    const stroops = BigInt(whole) * 10_000_000n + BigInt(fraction.padEnd(7, '0') || '0');
+    return sign === '-' ? -stroops : stroops;
   }
 }

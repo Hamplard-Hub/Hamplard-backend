@@ -5,11 +5,14 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { StellarService } from '../../common/stellar/stellar.service';
-import { RefundStatus, EnrollmentStatus, UserRole } from '@prisma/client';
+import { RefundStatus, EnrollmentStatus, UserRole, AuditAction, AuditTargetType, NotificationType } from '@prisma/client';
 import { CreateRefundDto } from './dto/create-refund.dto';
 import { ApproveRefundDto } from './dto/approve-refund.dto';
 import { RejectRefundDto } from './dto/reject-refund.dto';
 import { ProcessRefundDto } from './dto/process-refund.dto';
+import { AnalyticsService } from '../analytics/analytics.service';
+import { NotificationsService } from '../notifications/notifications.service';
+import { SERVER_ANALYTICS_EVENTS } from '../analytics/dto/track-analytics-event.dto';
 
 /** Refund requests must be filed within this many days of enrollment. */
 const REFUND_ELIGIBILITY_WINDOW_DAYS = 14;
@@ -21,6 +24,8 @@ export class RefundsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly stellar: StellarService,
+    private readonly analytics: AnalyticsService,
+    private readonly notifications: NotificationsService,
   ) {}
 
   // ----------------------------------------------------------
@@ -57,10 +62,24 @@ export class RefundsService {
       );
     }
 
+    // Issue #250: Sum previously processed/approved refunds and cap new requests at remaining balance
+    const previousRefunds = await this.prisma.refund.aggregate({
+      where: {
+        enrollmentId: dto.enrollmentId,
+        status: { in: [RefundStatus.PROCESSED, RefundStatus.APPROVED] },
+      },
+      _sum: { approvedAmount: true },
+    });
+
     const amountPaid = Number(enrollment.amountPaid);
+    const previouslyRefunded = Number(previousRefunds._sum.approvedAmount || 0);
+    const remainingBalance = amountPaid - previouslyRefunded;
+
     const requestedAmount = dto.requestedAmount ?? amountPaid;
-    if (requestedAmount > amountPaid) {
-      throw new BadRequestException('Requested amount cannot exceed the amount paid');
+    if (requestedAmount > remainingBalance) {
+      throw new BadRequestException(
+        `Requested amount cannot exceed remaining balance (${remainingBalance} USDC)`,
+      );
     }
 
     const refund = await this.prisma.refund.create({
@@ -74,6 +93,14 @@ export class RefundsService {
     });
 
     this.logger.log(`Refund requested: ${refund.id} for enrollment ${dto.enrollmentId}`);
+
+    // Issue #338 — surface the request in the admin refund queue
+    await this.notifications.notifyAdmins(
+      NotificationType.REFUND_REQUESTED,
+      'New refund request',
+      `A student requested a refund of ${requestedAmount} USDC`,
+      { refundId: refund.id, enrollmentId: dto.enrollmentId, studentId, requestedAmount },
+    );
     return refund;
   }
 
@@ -131,49 +158,134 @@ export class RefundsService {
   // ADMIN — approve / reject / process
   // ----------------------------------------------------------
 
-  async approve(id: string, adminId: string, dto: ApproveRefundDto) {
+  async approve(id: string, adminId: string, dto: ApproveRefundDto, ipAddress?: string) {
     const refund = await this.getPendingOrThrow(id);
     const enrollment = await this.prisma.enrollment.findUniqueOrThrow({
       where: { id: refund.enrollmentId },
     });
+
+    // Issue #250: Sum previously processed/approved refunds and cap approvals at remaining balance
+    const previousRefunds = await this.prisma.refund.aggregate({
+      where: {
+        enrollmentId: refund.enrollmentId,
+        status: { in: [RefundStatus.PROCESSED, RefundStatus.APPROVED] },
+        id: { not: id }, // Exclude current refund
+      },
+      _sum: { approvedAmount: true },
+    });
+
+    const amountPaid = Number(enrollment.amountPaid);
+    const previouslyRefunded = Number(previousRefunds._sum.approvedAmount || 0);
+    const remainingBalance = amountPaid - previouslyRefunded;
 
     const requestedAmount = Number(refund.requestedAmount);
     const approvedAmount = dto.approvedAmount ?? requestedAmount;
     if (approvedAmount > requestedAmount) {
       throw new BadRequestException('Approved amount cannot exceed the requested amount');
     }
-    if (approvedAmount > Number(enrollment.amountPaid)) {
-      throw new BadRequestException('Approved amount cannot exceed the amount paid');
+    if (approvedAmount > remainingBalance) {
+      throw new BadRequestException(
+        `Approved amount cannot exceed remaining balance (${remainingBalance} USDC)`,
+      );
     }
 
-    return this.prisma.refund.update({
+    const reviewedAt = new Date();
+    const updated = await this.prisma.refund.update({
       where: { id },
       data: {
         status: RefundStatus.APPROVED,
         approvedAmount,
-        isPartial: approvedAmount < Number(enrollment.amountPaid),
+        isPartial: approvedAmount < amountPaid,
         adminNote: dto.adminNote,
+        reviewedById: adminId,
+        reviewedAt,
       },
     });
-  }
 
-  async reject(id: string, adminId: string, dto: RejectRefundDto) {
-    await this.getPendingOrThrow(id);
-    return this.prisma.refund.update({
-      where: { id },
-      data: { status: RefundStatus.REJECTED, adminNote: dto.reason },
+    // Audit log
+    await this.prisma.adminAuditLog.create({
+      data: {
+        actorId: adminId,
+        action: AuditAction.REFUND_APPROVED,
+        targetType: AuditTargetType.REFUND,
+        targetId: id,
+        metadata: {
+          enrollmentId: refund.enrollmentId,
+          studentId: refund.studentId,
+          requestedAmount,
+          approvedAmount,
+          isPartial: approvedAmount < amountPaid,
+          adminNote: dto.adminNote,
+        },
+        ipAddress,
+      },
     });
+
+    await this.notifications.notifyUser(
+      refund.studentId,
+      NotificationType.REFUND_APPROVED,
+      'Refund request approved',
+      `Your refund request was approved for ${approvedAmount} USDC.${dto.adminNote ? ` Admin note: ${dto.adminNote}` : ''}`,
+      { refundId: id, status: RefundStatus.APPROVED, approvedAmount, adminNote: dto.adminNote ?? null },
+    );
+
+    return updated;
   }
 
-  async process(id: string, adminId: string, dto: ProcessRefundDto) {
+  async reject(id: string, adminId: string, dto: RejectRefundDto, ipAddress?: string) {
+    const refund = await this.getPendingOrThrow(id);
+    const reviewedAt = new Date();
+    const updated = await this.prisma.refund.update({
+      where: { id },
+      data: {
+        status: RefundStatus.REJECTED,
+        adminNote: dto.reason,
+        reviewedById: adminId,
+        reviewedAt,
+      },
+    });
+
+    // Audit log
+    await this.prisma.adminAuditLog.create({
+      data: {
+        actorId: adminId,
+        action: AuditAction.REFUND_REJECTED,
+        targetType: AuditTargetType.REFUND,
+        targetId: id,
+        metadata: {
+          enrollmentId: refund.enrollmentId,
+          studentId: refund.studentId,
+          requestedAmount: Number(refund.requestedAmount),
+          reason: dto.reason,
+        },
+        ipAddress,
+      },
+    });
+
+    await this.notifications.notifyUser(
+      refund.studentId,
+      NotificationType.REFUND_REJECTED,
+      'Refund request rejected',
+      `Your refund request was rejected. Admin note: ${dto.reason}`,
+      { refundId: id, status: RefundStatus.REJECTED, adminNote: dto.reason },
+    );
+
+    return updated;
+  }
+
+  async process(id: string, adminId: string, dto: ProcessRefundDto, ipAddress?: string) {
     const refund = await this.prisma.refund.findUnique({ where: { id } });
     if (!refund) throw new NotFoundException('Refund not found');
     if (refund.status !== RefundStatus.APPROVED) {
       throw new BadRequestException('Only APPROVED refunds can be processed');
     }
 
+    // Issue #249: Reject refunds with unverified transaction hashes
     const txStatus = await this.stellar.getTransactionStatus(dto.txHash);
-    if (txStatus && !txStatus.successful) {
+    if (txStatus === null) {
+      throw new BadRequestException('The provided refund transaction hash could not be verified (not found on-chain)');
+    }
+    if (!txStatus.successful) {
       throw new BadRequestException('The provided refund transaction did not succeed on-chain');
     }
 
@@ -195,7 +307,37 @@ export class RefundsService {
         : []),
     ]);
 
+    // Audit log
+    await this.prisma.adminAuditLog.create({
+      data: {
+        actorId: adminId,
+        action: AuditAction.REFUND_PROCESSED,
+        targetType: AuditTargetType.REFUND,
+        targetId: id,
+        metadata: {
+          enrollmentId: refund.enrollmentId,
+          studentId: refund.studentId,
+          approvedAmount: Number(refund.approvedAmount),
+          txHash: dto.txHash,
+          isFullRefund,
+        },
+        ipAddress,
+      },
+    });
+
     this.logger.log(`Refund processed: ${id} (${isFullRefund ? 'full' : 'partial'})`);
+    await this.analytics.trackEvent(
+      {
+        eventType: SERVER_ANALYTICS_EVENTS.REFUND_PROCESSED,
+        properties: {
+          refundId: id,
+          enrollmentId: refund.enrollmentId,
+          amount: Number(refund.approvedAmount),
+          isFullRefund,
+        },
+      },
+      { userId: refund.studentId, source: 'server' },
+    );
     return updatedRefund;
   }
 

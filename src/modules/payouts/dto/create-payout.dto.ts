@@ -5,6 +5,7 @@ import {
   IsOptional,
   IsEnum,
   IsDateString,
+  IsBoolean,
 } from 'class-validator';
 import { PayoutStatus } from '@prisma/client';
 
@@ -36,4 +37,9 @@ export class UpdatePayoutStatusDto {
   @IsOptional()
   @IsString()
   txHash?: string;
+
+  /** Send false to state that txHash could not be verified; COMPLETED is then rejected. */
+  @IsOptional()
+  @IsBoolean()
+  txHashVerified?: boolean;
 }

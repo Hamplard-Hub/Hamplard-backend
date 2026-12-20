@@ -8,6 +8,8 @@ import { ConfigService } from '@nestjs/config';
 import axios from 'axios';
 import * as crypto from 'crypto';
 
+import { PrismaService } from '../../common/prisma/prisma.service';
+
 export type CdnAssetVisibility = 'public' | 'private';
 
 export interface CdnUrlOptions {
@@ -23,6 +25,13 @@ export interface SignedUrlValidation {
   path?: string;
   expiresAt?: Date;
   reason?: string;
+}
+
+/** A short-lived signed URL for a private lesson media file (issue #335). */
+export interface SignedMediaUrl {
+  url: string;
+  /** null when the media is hosted externally and cannot be signed */
+  expiresAt: string | null;
 }
 
 export interface CacheInvalidationRequest {
@@ -52,17 +61,23 @@ export class CdnService {
   private readonly originBaseUrl: string;
   private readonly signingSecret: string;
   private readonly defaultSignedTtl: number;
-  private readonly invalidations = new Map<string, CacheInvalidationRequest>();
+  private readonly lessonMediaTtl: number;
 
-  constructor(private readonly config: ConfigService) {
+  constructor(
+    private readonly config: ConfigService,
+    private readonly prisma: PrismaService,
+  ) {
     this.cdnBaseUrl = this.stripTrailingSlash(
       this.config.get<string>('CDN_BASE_URL', 'https://cdn.hamplard.com'),
     );
+    // Stored files are served by FilesController under the API prefix
+    // (e.g. http://localhost:3000/api/v1/uploads/...).
+    const defaultOrigin =
+      this.stripTrailingSlash(this.config.get<string>('APP_BASE_URL', 'http://localhost:3000')) +
+      '/' +
+      this.config.get<string>('API_PREFIX', 'api/v1').replace(/^\/+|\/+$/g, '');
     this.originBaseUrl = this.stripTrailingSlash(
-      this.config.get<string>(
-        'CDN_ORIGIN_BASE_URL',
-        this.config.get<string>('APP_BASE_URL', 'http://localhost:3000'),
-      ),
+      this.config.get<string>('CDN_ORIGIN_BASE_URL', defaultOrigin),
     );
     this.signingSecret = this.config.get<string>(
       'CDN_SIGNING_SECRET',
@@ -72,6 +87,59 @@ export class CdnService {
       'CDN_SIGNED_URL_TTL_SECONDS',
       3600,
     );
+    this.lessonMediaTtl = Number(
+      this.config.get<number>('LESSON_VIDEO_URL_TTL_SECONDS', 300),
+    );
+  }
+
+  /**
+   * Issue #335: turns a stored lesson media reference (origin path such as
+   * /uploads/courses/c1/lessons/l1/x.mp4, or a CDN/origin URL to one) into a
+   * short-lived signed URL. Call only after enrollment / drip checks pass.
+   * Media hosted outside our upload store (e.g. a third-party embed URL) can't
+   * be signed by us and is returned unchanged with no expiry.
+   */
+  signLessonMediaUrl(
+    stored: string | null | undefined,
+    expiresInSeconds: number = this.lessonMediaTtl,
+  ): SignedMediaUrl | null {
+    if (!stored?.trim()) return null;
+    const originPath = this.toUploadOriginPath(stored);
+    if (!originPath) {
+      return { url: stored, expiresAt: null };
+    }
+    const delivery = this.generateCdnUrl(originPath, {
+      visibility: 'private',
+      expiresInSeconds,
+    });
+    return { url: delivery.cdnUrl, expiresAt: delivery.expiresAt ?? null };
+  }
+
+  /**
+   * Resolves a stored media reference to its `/uploads/...` origin path — the
+   * path FilesController verifies signatures against — or null when it points
+   * outside our upload store.
+   */
+  toUploadOriginPath(stored: string): string | null {
+    const trimmed = stored.trim();
+    let pathname = trimmed;
+    if (/^https?:\/\//i.test(trimmed)) {
+      let parsed: URL;
+      try {
+        parsed = new URL(trimmed);
+      } catch {
+        return null;
+      }
+      const ownHosts = [this.cdnBaseUrl, this.originBaseUrl].map((base) => {
+        try { return new URL(base).host; } catch { return null; }
+      });
+      if (!ownHosts.includes(parsed.host)) return null;
+      pathname = parsed.pathname;
+    }
+    const index = pathname.indexOf('/uploads/');
+    if (index >= 0) return pathname.slice(index);
+    if (pathname.startsWith('uploads/')) return `/${pathname}`;
+    return null;
   }
 
   /**
@@ -91,14 +159,14 @@ export class CdnService {
         options.expiresInSeconds ?? this.defaultSignedTtl;
       const expiresAt = Math.floor(Date.now() / 1000) + expiresIn;
       const signature = this.sign(normalizedPath, expiresAt);
-      const cdnUrl =
-        `${this.cdnBaseUrl}${normalizedPath}` +
-        `?expires=${expiresAt}&signature=${signature}`;
+      const query = `?expires=${expiresAt}&signature=${signature}`;
+      const cdnUrl = `${this.cdnBaseUrl}${normalizedPath}${query}`;
 
       return {
         originUrl: normalizedPath,
         cdnUrl,
-        fallbackUrl,
+        // The origin also requires the signature for private assets.
+        fallbackUrl: `${fallbackUrl}${query}`,
         visibility,
         expiresAt: new Date(expiresAt * 1000).toISOString(),
       };
@@ -123,9 +191,21 @@ export class CdnService {
       return { valid: false, expired: false, reason: 'Invalid URL' };
     }
 
-    const expiresRaw = parsed.searchParams.get('expires');
-    const signature = parsed.searchParams.get('signature');
+    return this.verifySignature(
+      parsed.pathname,
+      parsed.searchParams.get('expires'),
+      parsed.searchParams.get('signature'),
+    );
+  }
 
+  /**
+   * Verify an expiry/signature pair for an asset path (e.g. /uploads/kyc/x.pdf).
+   */
+  verifySignature(
+    assetPath: string,
+    expiresRaw?: string | null,
+    signature?: string | null,
+  ): SignedUrlValidation {
     if (!expiresRaw || !signature) {
       return {
         valid: false,
@@ -139,7 +219,7 @@ export class CdnService {
       return { valid: false, expired: false, reason: 'Invalid expires value' };
     }
 
-    const path = parsed.pathname;
+    const path = assetPath;
     const expiresAt = new Date(expiresAtSec * 1000);
     const nowSec = Math.floor(Date.now() / 1000);
 
@@ -196,13 +276,21 @@ export class CdnService {
     }
 
     const normalized = paths.map((p) => this.normalizePath(p));
-    const request: CacheInvalidationRequest = {
-      id: crypto.randomUUID(),
-      paths: normalized,
-      status: 'pending',
-      requestedAt: new Date(),
-    };
-    this.invalidations.set(request.id, request);
+    const id = crypto.randomUUID();
+    const requestedAt = new Date();
+
+    const record = await this.prisma.cdnInvalidationRequest.create({
+      data: {
+        id,
+        paths: JSON.stringify(normalized),
+        status: 'pending',
+        requestedAt,
+      },
+    });
+
+    let status: 'completed' | 'failed' = 'completed';
+    let completedAt: Date | undefined = new Date();
+    let errorMsg: string | undefined = undefined;
 
     try {
       const purgeUrl = this.config.get<string>('CDN_PURGE_URL');
@@ -219,32 +307,64 @@ export class CdnService {
         );
       }
 
-      request.status = 'completed';
-      request.completedAt = new Date();
       this.logger.log(
-        `CDN cache invalidation completed: ${request.id} (${normalized.length} paths)`,
+        `CDN cache invalidation completed: ${id} (${normalized.length} paths)`,
       );
     } catch (error) {
-      request.status = 'failed';
-      request.completedAt = new Date();
-      request.error = error?.message ?? 'Unknown purge error';
+      status = 'failed';
+      completedAt = new Date();
+      errorMsg = error?.message ?? 'Unknown purge error';
       this.logger.warn(
-        `CDN cache invalidation failed: ${request.id} — ${request.error}`,
+        `CDN cache invalidation failed: ${id} — ${errorMsg}`,
       );
     }
 
-    this.invalidations.set(request.id, request);
-    return request;
+    const updated = await this.prisma.cdnInvalidationRequest.update({
+      where: { id },
+      data: {
+        status,
+        completedAt,
+        error: errorMsg,
+      },
+    });
+
+    return {
+      id: updated.id,
+      paths: JSON.parse(updated.paths),
+      status: updated.status as 'pending' | 'completed' | 'failed',
+      requestedAt: updated.requestedAt,
+      completedAt: updated.completedAt ?? undefined,
+      error: updated.error ?? undefined,
+    };
   }
 
-  getInvalidationRequest(id: string): CacheInvalidationRequest | undefined {
-    return this.invalidations.get(id);
+  async getInvalidationRequest(id: string): Promise<CacheInvalidationRequest | undefined> {
+    const record = await this.prisma.cdnInvalidationRequest.findUnique({
+      where: { id },
+    });
+    if (!record) return undefined;
+    return {
+      id: record.id,
+      paths: JSON.parse(record.paths),
+      status: record.status as 'pending' | 'completed' | 'failed',
+      requestedAt: record.requestedAt,
+      completedAt: record.completedAt ?? undefined,
+      error: record.error ?? undefined,
+    };
   }
 
-  listInvalidationRequests(): CacheInvalidationRequest[] {
-    return Array.from(this.invalidations.values()).sort(
-      (a, b) => b.requestedAt.getTime() - a.requestedAt.getTime(),
-    );
+  async listInvalidationRequests(): Promise<CacheInvalidationRequest[]> {
+    const records = await this.prisma.cdnInvalidationRequest.findMany({
+      orderBy: { requestedAt: 'desc' },
+    });
+    return records.map((record) => ({
+      id: record.id,
+      paths: JSON.parse(record.paths),
+      status: record.status as 'pending' | 'completed' | 'failed',
+      requestedAt: record.requestedAt,
+      completedAt: record.completedAt ?? undefined,
+      error: record.error ?? undefined,
+    }));
   }
 
   /**
@@ -296,7 +416,7 @@ export class CdnService {
   private toOriginUrl(cdnUrl: string): string {
     try {
       const parsed = new URL(cdnUrl);
-      return `${this.originBaseUrl}${parsed.pathname}`;
+      return `${this.originBaseUrl}${parsed.pathname}${parsed.search}`;
     } catch {
       return `${this.originBaseUrl}${this.normalizePath(cdnUrl)}`;
     }

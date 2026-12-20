@@ -1,10 +1,18 @@
-import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Cron } from '@nestjs/schedule';
+import { GoogleAuth } from 'google-auth-library';
 import * as nodemailer from 'nodemailer';
 import { PrismaService } from '../../common/prisma/prisma.service';
-import { NotificationType } from '@prisma/client';
+import { NotificationType, UserRole } from '@prisma/client';
 import { QueueService } from '../../common/queue/queue.service';
+import { CronMonitorService } from '../cron-monitor/cron-monitor.service';
+import { UpdateNotificationPreferenceDto } from './dto/update-notification-preference.dto';
+import { getBooleanConfig } from '../../common/utils/config.utils';
+
+type ChannelState = { email: boolean; push: boolean; inApp: boolean };
+
+const DEFAULT_CHANNEL_STATE: ChannelState = { email: true, push: true, inApp: true };
 
 @Injectable()
 export class NotificationsService {
@@ -15,11 +23,20 @@ export class NotificationsService {
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
     private readonly queueService: QueueService,
+    @Optional() private readonly cronMonitor?: CronMonitorService,
   ) {
+    const rawPort = this.config.get<string | number>('SMTP_PORT');
+    const parsedPort = rawPort === undefined || rawPort === null || rawPort === '' ? 587 : Number(rawPort);
+    const port = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 587;
+    if (rawPort !== undefined && rawPort !== null && rawPort !== '' && port !== parsedPort) {
+      this.logger.warn(`Invalid SMTP_PORT "${rawPort}", falling back to 587`);
+    }
+
     this.transporter = nodemailer.createTransport({
       host: this.config.get('SMTP_HOST'),
-      port: this.config.get<number>('SMTP_PORT', 587),
-      secure: false,
+      port,
+      secure: getBooleanConfig(this.config, 'SMTP_SECURE', false),
+      requireTLS: getBooleanConfig(this.config, 'SMTP_REQUIRE_TLS', false),
       auth: {
         user: this.config.get('SMTP_USER'),
         pass: this.config.get('SMTP_PASS'),
@@ -35,12 +52,17 @@ export class NotificationsService {
     data?: Record<string, any>,
   ) {
     try {
+      // A missing preference row means "defaults" — nothing is inserted here, so
+      // concurrent notifications for a new user cannot collide on (userId, type).
+      const channelState = await this.getChannelState(userId, type);
+
+      // The notification is always stored (audit trail); types with inApp disabled
+      // are filtered out of the feed at read time.
       const notification = await this.prisma.notification.create({
         data: { userId, type, title, message, data: data ?? {} },
       });
 
-      const preferences = await this.getPreferences(userId);
-      const channelState = preferences[type] ?? { email: true, push: true, inApp: true };
+      await this.ensureDigestPreference(userId);
 
       const user = await this.prisma.user.findUnique({ where: { id: userId } });
       let emailJobId: string | undefined;
@@ -55,6 +77,11 @@ export class NotificationsService {
             type,
           });
           emailJobId = job.id;
+          // Mark as emailed so the daily digest does not send it a second time.
+          await this.prisma.notification.update({
+            where: { id: notification.id },
+            data: { emailSent: true },
+          });
         } catch (error) {
           this.logger.error(`Failed to enqueue email for user ${userId}`, error.message);
         }
@@ -70,9 +97,54 @@ export class NotificationsService {
     }
   }
 
+  /**
+   * Issue #338 — fans a notification out to every active ADMIN user so new
+   * queue items (disputes, KYC, refunds, course reviews) are noticed promptly.
+   *
+   * Admins opt out per type through the regular preference endpoint
+   * (`PATCH /notifications/preferences/:type`): an admin with email, push and
+   * in-app all disabled for the type is skipped entirely. Partially disabled
+   * channels are honoured by notifyUser as usual.
+   *
+   * Never throws — a notification failure must not fail the business action.
+   */
+  async notifyAdmins(
+    type: NotificationType,
+    title: string,
+    message: string,
+    data?: Record<string, any>,
+  ) {
+    try {
+      const admins = await this.prisma.user.findMany({
+        where: { role: UserRole.ADMIN, isBanned: false, deletedAt: null, deactivatedAt: null },
+        select: { id: true },
+      });
+      if (!admins.length) return [];
+
+      const adminIds = admins.map((admin) => admin.id);
+      const optedOut = await this.prisma.notificationPreference.findMany({
+        where: { userId: { in: adminIds }, type, email: false, push: false, inApp: false },
+        select: { userId: true },
+      });
+      const optedOutIds = new Set(optedOut.map((pref) => pref.userId));
+      const recipients = adminIds.filter((id) => !optedOutIds.has(id));
+
+      const results = await Promise.all(
+        recipients.map((adminId) => this.notifyUser(adminId, type, title, message, data)),
+      );
+      return results.filter(Boolean);
+    } catch (error) {
+      this.logger.error(`Failed to notify admins (${type})`, error.message);
+      return [];
+    }
+  }
+
   async findForUser(userId: string, unreadOnly = false, page = 1, limit = 20) {
     const where: any = { userId };
     if (unreadOnly) where.read = false;
+
+    const hiddenTypes = await this.getInAppDisabledTypes(userId);
+    if (hiddenTypes.length) where.type = { notIn: hiddenTypes };
 
     const [notifications, total] = await this.prisma.$transaction([
       this.prisma.notification.findMany({
@@ -88,10 +160,15 @@ export class NotificationsService {
   }
 
   async getUnreadCount(userId: string) {
+    const hiddenTypes = await this.getInAppDisabledTypes(userId);
     const count = await this.prisma.notification.count({
-      where: { userId, read: false },
+      where: {
+        userId,
+        read: false,
+        ...(hiddenTypes.length ? { type: { notIn: hiddenTypes } } : {}),
+      },
     });
-    return { count, unreadCount: count };
+    return { count };
   }
 
   async processEmailJob(data: {
@@ -137,7 +214,6 @@ export class NotificationsService {
       success: true,
       notification: updatedNotification,
       count: unreadCount,
-      unreadCount,
     };
   }
 
@@ -155,7 +231,6 @@ export class NotificationsService {
       success: true,
       markedCount: result.count,
       count: unreadCount,
-      unreadCount,
     };
   }
 
@@ -184,6 +259,19 @@ export class NotificationsService {
     return { registered: true, token: normalized, userId };
   }
 
+  /**
+   * Removes a device token owned by the user. Another user's token is reported
+   * the same way as an unknown one, so callers cannot probe for tokens.
+   */
+  async unregisterDeviceToken(userId: string, token: string) {
+    this.assertValidToken(token);
+
+    const { count } = await this.prisma.notificationDeviceToken.deleteMany({
+      where: { userId, token: token.trim() },
+    });
+    return { removed: count > 0 };
+  }
+
   async listActiveTokens(userId: string) {
     const tokens = await this.prisma.notificationDeviceToken.findMany({
       where: { userId, isActive: true },
@@ -193,38 +281,44 @@ export class NotificationsService {
     return tokens;
   }
 
+  /**
+   * Returns the channel settings for every notification type. Types without a
+   * stored row fall back to the defaults (all channels enabled) without writing.
+   */
   async getPreferences(userId: string) {
-    await this.ensurePreferenceDefaults(userId);
-
     const prefs = await this.prisma.notificationPreference.findMany({
       where: { userId },
-      orderBy: { type: 'asc' },
     });
+    const stored = new Map(prefs.map((pref) => [pref.type, pref]));
 
-    return prefs.reduce((acc, pref) => {
-      acc[pref.type] = { email: pref.email, push: pref.push, inApp: pref.inApp };
-      return acc;
-    }, {} as Record<string, { email: boolean; push: boolean; inApp: boolean }>);
+    return Object.values(NotificationType)
+      .sort()
+      .reduce((acc, type) => {
+        const pref = stored.get(type);
+        acc[type] = pref
+          ? { email: pref.email, push: pref.push, inApp: pref.inApp }
+          : { ...DEFAULT_CHANNEL_STATE };
+        return acc;
+      }, {} as Record<string, ChannelState>);
   }
 
-  async updatePreference(userId: string, type: NotificationType, preferences: { email?: boolean; push?: boolean; inApp?: boolean }) {
+  async updatePreference(userId: string, type: NotificationType, preferences: UpdateNotificationPreferenceDto) {
     this.assertValidNotificationType(type);
 
-    await this.ensurePreferenceDefaults(userId);
+    // True PATCH semantics: only the channels present in the body are changed.
+    const changes: Partial<ChannelState> = {};
+    if (preferences.email !== undefined) changes.email = preferences.email;
+    if (preferences.push !== undefined) changes.push = preferences.push;
+    if (preferences.inApp !== undefined) changes.inApp = preferences.inApp;
 
     const record = await this.prisma.notificationPreference.upsert({
       where: { userId_type: { userId, type } },
-      update: {
-        email: preferences.email ?? true,
-        push: preferences.push ?? true,
-        inApp: preferences.inApp ?? true,
-      },
+      update: changes,
       create: {
         userId,
         type,
-        email: preferences.email ?? true,
-        push: preferences.push ?? true,
-        inApp: preferences.inApp ?? true,
+        ...DEFAULT_CHANNEL_STATE,
+        ...changes,
       },
     });
 
@@ -236,8 +330,6 @@ export class NotificationsService {
   }
 
   async updateDigestPreference(userId: string, emailEnabled: boolean) {
-    await this.ensurePreferenceDefaults(userId);
-
     return this.prisma.notificationDigestPreference.upsert({
       where: { userId },
       update: { emailEnabled },
@@ -245,52 +337,91 @@ export class NotificationsService {
     });
   }
 
+  private static readonly DIGEST_BATCH_SIZE = 100;
+
   @Cron('0 0 8 * * *')
   async sendDailyDigest() {
-    const users = await this.prisma.notificationDigestPreference.findMany({
-      where: { emailEnabled: true },
-      include: { user: true },
-    });
+    const doDigest = async () => {
+      let cursor: string | undefined;
 
-    for (const entry of users) {
-      const since = entry.lastDigestAt ?? new Date(Date.now() - 24 * 60 * 60 * 1000);
-      const unreadNotifications = await this.prisma.notification.findMany({
-        where: {
-          userId: entry.userId,
-          read: false,
-          createdAt: { gte: since },
-        },
-        orderBy: { createdAt: 'desc' },
-      });
-
-      if (!unreadNotifications.length) {
-        continue;
-      }
-
-      const html = this.renderDigestTemplate(entry.user.name ?? entry.user.email ?? 'there', unreadNotifications);
-      const recipient = entry.user.email;
-      if (!recipient) {
-        this.logger.warn(`Skipping digest for ${entry.userId}: no email address`);
-        continue;
-      }
-
-      try {
-        await this.transporter.sendMail({
-          from: this.config.get('EMAIL_FROM', 'noreply@hamplard.com'),
-          to: recipient,
-          subject: 'Your daily Hamplard digest',
-          text: `You have ${unreadNotifications.length} unread updates.`,
-          html,
+      while (true) {
+        const batch = await this.prisma.notificationDigestPreference.findMany({
+          where: { emailEnabled: true },
+          include: { user: true },
+          orderBy: { id: 'asc' },
+          take: NotificationsService.DIGEST_BATCH_SIZE,
+          ...(cursor ? { skip: 1, cursor: { id: cursor } } : {}),
         });
-        await this.prisma.notificationDigestPreference.update({
-          where: { id: entry.id },
-          data: { lastDigestAt: new Date() },
-        });
-        this.logger.log(`Digest email sent to ${recipient}`);
-      } catch (error) {
-        this.logger.error(`Digest email failed for ${recipient}`, error.message);
+
+        if (!batch.length) {
+          break;
+        }
+        cursor = batch[batch.length - 1].id;
+
+        for (const entry of batch) {
+          const since = entry.lastDigestAt ?? new Date(Date.now() - 24 * 60 * 60 * 1000);
+
+          // Types the user has disabled for email must not appear in the digest.
+          const emailDisabledPrefs = await this.prisma.notificationPreference.findMany({
+            where: { userId: entry.userId, email: false },
+            select: { type: true },
+          });
+          const emailDisabledTypes = emailDisabledPrefs.map((pref) => pref.type);
+
+          const unreadNotifications = await this.prisma.notification.findMany({
+            where: {
+              userId: entry.userId,
+              read: false,
+              emailSent: false,
+              createdAt: { gte: since },
+              ...(emailDisabledTypes.length ? { type: { notIn: emailDisabledTypes } } : {}),
+            },
+            orderBy: { createdAt: 'desc' },
+          });
+
+          if (!unreadNotifications.length) {
+            continue;
+          }
+
+          const html = this.renderDigestTemplate(entry.user.name ?? entry.user.email ?? 'there', unreadNotifications);
+          const recipient = entry.user.email;
+          if (!recipient) {
+            this.logger.warn(`Skipping digest for ${entry.userId}: no email address`);
+            continue;
+          }
+
+          try {
+            await this.transporter.sendMail({
+              from: this.config.get('EMAIL_FROM', 'noreply@hamplard.com'),
+              to: recipient,
+              subject: 'Your daily Hamplard digest',
+              text: `You have ${unreadNotifications.length} unread updates.`,
+              html,
+            });
+            await this.prisma.notification.updateMany({
+              where: { id: { in: unreadNotifications.map((n) => n.id) } },
+              data: { emailSent: true },
+            });
+            await this.prisma.notificationDigestPreference.update({
+              where: { id: entry.id },
+              data: { lastDigestAt: new Date() },
+            });
+            this.logger.log(`Digest email sent to ${recipient}`);
+          } catch (error: any) {
+            this.logger.error(`Digest email failed for ${recipient}`, error.message);
+          }
+        }
+
+        if (batch.length < NotificationsService.DIGEST_BATCH_SIZE) {
+          break;
+        }
       }
+    };
+
+    if (this.cronMonitor) {
+      return this.cronMonitor.run('notification-daily-digest', doDigest);
     }
+    return doDigest();
   }
 
   /** Emails a generated invoice PDF to the student. */
@@ -301,6 +432,8 @@ export class NotificationsService {
     pdfBuffer: Buffer,
   ): Promise<boolean> {
     const platformName = this.config.get('PLATFORM_NAME', 'Hamplard');
+    const safePlatformName = this.escapeHtml(platformName);
+    const safeCourseTitle = this.escapeHtml(courseTitle);
     try {
       await this.transporter.sendMail({
         from: this.config.get('EMAIL_FROM', 'noreply@hamplard.com'),
@@ -309,9 +442,9 @@ export class NotificationsService {
         text: `Thank you for your purchase of "${courseTitle}". Your invoice #${invoiceNumber} is attached.`,
         html: `
           <div style="font-family:sans-serif;max-width:600px;margin:0 auto;padding:24px;">
-            <h2 style="color:#059669;">${platformName}</h2>
+            <h2 style="color:#059669;">${safePlatformName}</h2>
             <p style="color:#444;line-height:1.6;">
-              Thank you for your purchase of "${courseTitle}". Your invoice #${invoiceNumber} is attached.
+              Thank you for your purchase of "${safeCourseTitle}". Your invoice #${invoiceNumber} is attached.
             </p>
           </div>
         `,
@@ -345,45 +478,95 @@ export class NotificationsService {
       return;
     }
 
-    const serverKey = this.config.get<string>('FIREBASE_SERVER_KEY');
-    if (!serverKey) {
-      this.logger.warn(`Push delivery skipped for ${userId}: FIREBASE_SERVER_KEY is not configured`);
+    let accessToken: string;
+    let projectId: string;
+    try {
+      ({ accessToken, projectId } = await this.getFcmAccessToken());
+    } catch (error) {
+      this.logger.warn(`Push delivery skipped for ${userId}: ${(error as Error).message}`);
       return;
     }
 
-    const fcmUrl = this.config.get<string>('FIREBASE_FCM_URL', 'https://fcm.googleapis.com/fcm/send');
+    const fcmUrl = `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`;
 
     for (const tokenEntry of tokens) {
       try {
         const response = await fetch(fcmUrl, {
           method: 'POST',
           headers: {
-            Authorization: `key=${serverKey}`,
+            Authorization: `Bearer ${accessToken}`,
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
-            to: tokenEntry.token,
-            notification: payload.notification,
-            data: payload.data,
+            message: {
+              token: tokenEntry.token,
+              notification: payload.notification,
+              data: payload.data,
+            },
           }),
         });
 
         if (!response.ok) {
-          throw new Error(`FCM returned ${response.status}`);
+          const errorBody = await response.text().catch(() => '');
+          if (this.isInvalidFcmTokenResponse(response.status, errorBody)) {
+            await this.deactivateToken(tokenEntry.token);
+            this.logger.warn(`Deactivated invalid FCM token for ${userId} via ${tokenEntry.platform ?? 'mobile'}`);
+          } else {
+            throw new Error(`FCM returned ${response.status}: ${errorBody.slice(0, 200)}`);
+          }
+          continue;
         }
 
         this.logger.log(`Push delivered for ${userId} via ${tokenEntry.platform ?? 'mobile'}`);
       } catch (error) {
-        this.logger.error(`Push delivery failed for ${userId}`, error.message);
+        this.logger.error(`Push delivery failed for ${userId}`, (error as Error).message);
       }
     }
   }
 
+  private async getFcmAccessToken(): Promise<{ accessToken: string; projectId: string }> {
+    const projectId = this.config.get<string>('FIREBASE_PROJECT_ID');
+    const clientEmail = this.config.get<string>('FIREBASE_CLIENT_EMAIL');
+    const privateKey = this.config.get<string>('FIREBASE_PRIVATE_KEY')?.replace(/\\n/g, '\n');
+
+    if (!projectId || !clientEmail || !privateKey) {
+      throw new Error(
+        'FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY are not configured',
+      );
+    }
+
+    const auth = new GoogleAuth({
+      credentials: { client_email: clientEmail, private_key: privateKey },
+      scopes: ['https://www.googleapis.com/auth/firebase.messaging'],
+    });
+    const client = await auth.getClient();
+    const token = await client.getAccessToken();
+    const accessToken = typeof token === 'string' ? token : token?.token;
+    if (!accessToken) {
+      throw new Error('Failed to obtain FCM access token');
+    }
+    return { accessToken, projectId };
+  }
+
+  private isInvalidFcmTokenResponse(status: number, body: string): boolean {
+    if (status === 404 || status === 400) {
+      return /UNREGISTERED|INVALID_ARGUMENT|Requested entity was not found|not a valid FCM/i.test(body);
+    }
+    return false;
+  }
+
+  private async deactivateToken(token: string) {
+    await this.prisma.notificationDeviceToken.updateMany({
+      where: { token },
+      data: { isActive: false },
+    });
+  }
+
   private buildPushPayload(type: NotificationType, title: string, message: string, data?: Record<string, any>) {
-    const baseData = {
-      type,
-      ...(data ?? {}),
-    };
+    const baseData: Record<string, string> = {};
+    for (const [key, value] of Object.entries(data ?? {})) {
+      baseData[key] = typeof value === 'string' ? value : JSON.stringify(value ?? '');
+    }
 
     return {
       notification: {
@@ -391,6 +574,7 @@ export class NotificationsService {
         body: message,
       },
       data: {
+        type,
         ...baseData,
         click_action: 'FLUTTER_NOTIFICATION_CLICK',
       },
@@ -409,50 +593,61 @@ export class NotificationsService {
     }
   }
 
-  private async ensurePreferenceDefaults(userId: string) {
-    const availableTypes = Object.values(NotificationType);
-    const existing = await this.prisma.notificationPreference.findMany({
-      where: { userId },
+  /** Single-query lookup of one type's channels; a missing row means defaults. */
+  private async getChannelState(userId: string, type: NotificationType): Promise<ChannelState> {
+    const pref = await this.prisma.notificationPreference.findUnique({
+      where: { userId_type: { userId, type } },
+    });
+    return pref
+      ? { email: pref.email, push: pref.push, inApp: pref.inApp }
+      : { ...DEFAULT_CHANNEL_STATE };
+  }
+
+  private async getInAppDisabledTypes(userId: string): Promise<NotificationType[]> {
+    const disabled = await this.prisma.notificationPreference.findMany({
+      where: { userId, inApp: false },
       select: { type: true },
     });
-    const existingTypes = new Set(existing.map((item) => item.type));
+    return disabled.map((pref) => pref.type);
+  }
 
-    for (const type of availableTypes) {
-      if (!existingTypes.has(type as NotificationType)) {
-        await this.prisma.notificationPreference.create({
-          data: {
-            userId,
-            type: type as NotificationType,
-            email: true,
-            push: true,
-            inApp: true,
-          },
-        });
-      }
-    }
-
-    const digestPreference = await this.prisma.notificationDigestPreference.findUnique({
-      where: { userId },
+  /**
+   * Opts the user into the daily digest by default. `skipDuplicates` turns the
+   * insert into ON CONFLICT DO NOTHING, so concurrent calls never throw.
+   */
+  private async ensureDigestPreference(userId: string) {
+    await this.prisma.notificationDigestPreference.createMany({
+      data: [{ userId, emailEnabled: true }],
+      skipDuplicates: true,
     });
-    if (!digestPreference) {
-      await this.prisma.notificationDigestPreference.create({
-        data: { userId, emailEnabled: true },
-      });
-    }
   }
 
   private renderDigestTemplate(userName: string, notifications: Array<{ title: string; message: string }>) {
+    const safeUserName = this.escapeHtml(userName);
     const items = notifications
-      .map((item) => `<li style="margin-bottom:8px;"><strong>${item.title}</strong><div>${item.message}</div></li>`)
+      .map((item) => `<li style="margin-bottom:8px;"><strong>${this.escapeHtml(item.title)}</strong><div>${this.escapeHtml(item.message)}</div></li>`)
       .join('');
 
     return `
       <div style="font-family:sans-serif;max-width:600px;margin:0 auto;padding:24px;">
-        <h2 style="color:#059669;">Hi ${userName}</h2>
+        <h2 style="color:#059669;">Hi ${safeUserName}</h2>
         <p>You have ${notifications.length} unread updates waiting for you.</p>
         <ul>${items}</ul>
       </div>
     `;
+  }
+
+  private escapeHtml(value: string) {
+    return (value ?? '').replace(/[&<>"']/g, (character) => {
+      const entities: Record<string, string> = {
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;',
+      };
+      return entities[character];
+    });
   }
 
   private async sendEmail(
@@ -475,6 +670,9 @@ export class NotificationsService {
       PAYMENT_RECEIVED: '💰',
       NEW_ENROLLMENT: '👋',
       DISPUTE_FILED: '⚠️',
+      KYC_SUBMITTED: '🪪',
+      REFUND_REQUESTED: '↩️',
+      COURSE_SUBMITTED_FOR_REVIEW: '🔍',
       DISPUTE_RESOLVED: '✅',
       KYC_APPROVED: '🪪',
       KYC_REJECTED: '❌',
@@ -489,11 +687,11 @@ export class NotificationsService {
         text,
         html: `
           <div style="font-family:sans-serif;max-width:600px;margin:0 auto;padding:24px;">
-            <h2 style="color:#059669;">${platformName}</h2>
-            <p style="color:#444;line-height:1.6;">${text}</p>
+            <h2 style="color:#059669;">${this.escapeHtml(platformName)}</h2>
+            <p style="color:#444;line-height:1.6;">${this.escapeHtml(text)}</p>
             <hr style="border:none;border-top:1px solid #eee;margin:24px 0;" />
             <small style="color:#999;">
-              You're receiving this because you have an account on ${platformName}.
+              You're receiving this because you have an account on ${this.escapeHtml(platformName)}.
             </small>
           </div>
         `,

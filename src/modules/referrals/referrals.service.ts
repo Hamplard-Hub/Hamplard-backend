@@ -3,6 +3,7 @@ import {
   NotFoundException,
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Logger,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -11,6 +12,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import {
   DiscountType,
   NotificationType,
+  Prisma,
   ReferralRewardKind,
   ReferralRewardStatus,
   ReferralStatus,
@@ -266,30 +268,19 @@ export class ReferralsService {
     // Not referred — nothing to do
     if (!referral) return null;
 
-    // Already converted — idempotent
+    // Already converted — idempotent fast path
     if (referral.status === ReferralStatus.CONVERTED) {
       return referral;
     }
 
     const rules = await this.getRewardRules();
-
-    const referrerRewardCount = await this.prisma.referralReward.count({
-      where: {
-        beneficiaryId: referral.referrerId,
-        kind: ReferralRewardKind.REFERRER,
-        status: { in: [ReferralRewardStatus.ISSUED, ReferralRewardStatus.REDEEMED] },
-      },
-    });
-
-    const canIssueReferrerReward =
-      rules.referrerDiscountPercent > 0
-      && referrerRewardCount < rules.maxRewardsPerReferrer;
-
     const expiresAt = this.expiryDate(rules.rewardExpiryDays);
 
-    const updated = await this.prisma.$transaction(async (tx) => {
-      const converted = await tx.referral.update({
-        where: { id: referral.id },
+    const outcome = await this.prisma.$transaction(async (tx) => {
+      // Issue #289 — conditional update so only one concurrent caller can
+      // flip SIGNED_UP -> CONVERTED. Everyone else sees count === 0.
+      const { count } = await tx.referral.updateMany({
+        where: { id: referral.id, status: ReferralStatus.SIGNED_UP },
         data: {
           status: ReferralStatus.CONVERTED,
           convertedAt: new Date(),
@@ -297,12 +288,29 @@ export class ReferralsService {
         },
       });
 
+      if (count !== 1) {
+        const current = await tx.referral.findUnique({ where: { id: referral.id } });
+        return { converted: false, rewardIssued: false, referral: current };
+      }
+
       await tx.referralCode.update({
         where: { id: referral.referralCodeId },
         data: { totalConversions: { increment: 1 } },
       });
 
-      if (canIssueReferrerReward) {
+      const referrerRewardCount = await tx.referralReward.count({
+        where: {
+          beneficiaryId: referral.referrerId,
+          kind: ReferralRewardKind.REFERRER,
+          status: { in: [ReferralRewardStatus.ISSUED, ReferralRewardStatus.REDEEMED] },
+        },
+      });
+
+      const rewardIssued =
+        rules.referrerDiscountPercent > 0
+        && referrerRewardCount < rules.maxRewardsPerReferrer;
+
+      if (rewardIssued) {
         await tx.referralReward.create({
           data: {
             referralId: referral.id,
@@ -317,10 +325,16 @@ export class ReferralsService {
         });
       }
 
-      return converted;
+      const converted = await tx.referral.findUnique({ where: { id: referral.id } });
+      return { converted: true, rewardIssued, referral: converted };
     });
 
-    if (canIssueReferrerReward) {
+    // Lost the race to a concurrent conversion — nothing else to do
+    if (!outcome.converted) {
+      return outcome.referral;
+    }
+
+    if (outcome.rewardIssued) {
       try {
         await this.notifications.notifyUser(
           referral.referrerId,
@@ -335,9 +349,9 @@ export class ReferralsService {
     }
 
     this.logger.log(
-      `Referral converted: referred=${referredUserId} enrollment=${enrollmentId} rewardIssued=${canIssueReferrerReward}`,
+      `Referral converted: referred=${referredUserId} enrollment=${enrollmentId} rewardIssued=${outcome.rewardIssued}`,
     );
-    return updated;
+    return outcome.referral;
   }
 
   // ----------------------------------------------------------
@@ -466,6 +480,10 @@ export class ReferralsService {
 
   /**
    * Marks a referral reward as redeemed after a successful enrollment purchase.
+   *
+   * Rewards priced into a checkout quote are redeemed automatically with the
+   * enrollment (see redeemRewardWithinTransaction); this endpoint remains the
+   * post-purchase confirmation path for enrollments made without one.
    */
   async redeemReward(userId: string, rewardId: string, enrollmentId: string) {
     const reward = await this.prisma.referralReward.findUnique({ where: { id: rewardId } });
@@ -483,14 +501,96 @@ export class ReferralsService {
       throw new BadRequestException('This referral reward has expired');
     }
 
-    return this.prisma.referralReward.update({
-      where: { id: rewardId },
+    const enrollment = await this.prisma.enrollment.findUnique({
+      where: { id: enrollmentId },
+      include: { course: { select: { price: true } } },
+    });
+    if (!enrollment) {
+      throw new BadRequestException('Enrollment not found');
+    }
+    if (enrollment.studentId !== userId) {
+      throw new ForbiddenException('Enrollment does not belong to the authenticated user');
+    }
+
+    const originalPrice = Number(enrollment.course.price);
+    const paid = Number(enrollment.amountPaid);
+    const discountAmount = this.calculateDiscount(
+      reward.discountType,
+      Number(reward.discountValue),
+      originalPrice,
+    );
+    const expectedPaid = Math.max(0, originalPrice - discountAmount);
+    const applied =
+      discountAmount <= 0
+        ? Math.abs(paid - originalPrice) <= 0.01
+        : paid <= expectedPaid + 0.01 && paid < originalPrice - 0.01;
+
+    if (!applied) {
+      throw new BadRequestException(
+        'This enrollment was not created with the referral reward applied',
+      );
+    }
+
+    const now = new Date();
+    const { count } = await this.prisma.referralReward.updateMany({
+      where: {
+        id: rewardId,
+        beneficiaryId: userId,
+        status: ReferralRewardStatus.ISSUED,
+      },
       data: {
         status: ReferralRewardStatus.REDEEMED,
-        redeemedAt: new Date(),
+        redeemedAt: now,
         enrollmentId,
       },
     });
+    if (count !== 1) {
+      throw new BadRequestException('This referral reward is not available for redemption');
+    }
+
+    // Issue #332: record the discount source on the enrollment snapshot.
+    if (discountAmount > 0) {
+      await this.prisma.enrollment.update({
+        where: { id: enrollmentId },
+        data: {
+          discountSource: 'REFERRAL',
+          discountAmount: Number(discountAmount.toFixed(2)),
+        },
+      });
+    }
+
+    return this.prisma.referralReward.findUnique({ where: { id: rewardId } });
+  }
+
+  /**
+   * Marks a referral reward as redeemed inside the caller's transaction
+   * (issue #333). The discount was already priced into the checkout quote, so
+   * only ownership, status and expiry are re-checked — atomically, via a
+   * conditional update, so a reward can only ever be spent once.
+   */
+  async redeemRewardWithinTransaction(
+    tx: Prisma.TransactionClient,
+    rewardId: string,
+    userId: string,
+    enrollmentId: string,
+  ) {
+    const now = new Date();
+    const { count } = await tx.referralReward.updateMany({
+      where: {
+        id: rewardId,
+        beneficiaryId: userId,
+        status: ReferralRewardStatus.ISSUED,
+        OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+      },
+      data: {
+        status: ReferralRewardStatus.REDEEMED,
+        redeemedAt: now,
+        enrollmentId,
+      },
+    });
+    if (count !== 1) {
+      throw new BadRequestException('This referral reward is no longer available');
+    }
   }
 
   async deactivateCode(userId: string) {

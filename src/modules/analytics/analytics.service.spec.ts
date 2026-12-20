@@ -58,6 +58,72 @@ describe('AnalyticsService', () => {
       ).rejects.toThrow(BadRequestException);
     });
 
+    it('prevents clients from spoofing server-owned events but accepts server tracking', async () => {
+      await expect(
+        service.trackEvent({ eventType: 'enrollment_created' }),
+      ).rejects.toThrow(BadRequestException);
+
+      mockPrisma.analyticsEvent.create.mockResolvedValue({
+        id: 'evt-server',
+        eventType: 'enrollment_created',
+      });
+      await expect(
+        service.trackEvent(
+          { eventType: 'enrollment_created' },
+          { userId: 'student-1', source: 'server' },
+        ),
+      ).resolves.toMatchObject({ eventType: 'enrollment_created' });
+    });
+
+    it('rejects server-owned events from client batch submissions', async () => {
+      await expect(
+        service.trackEventsBatch({
+          events: [{ eventType: 'course_completed' }],
+        }),
+      ).rejects.toThrow(BadRequestException);
+      expect(mockPrisma.analyticsEvent.createMany).not.toHaveBeenCalled();
+    });
+
+    it('attributes events to the authenticated meta userId, not a client-supplied id', async () => {
+      mockPrisma.analyticsEvent.create.mockResolvedValue({
+        id: 'evt-2',
+        eventType: 'click',
+      });
+
+      await service.trackEvent(
+        { eventType: 'click', userId: 'other-user' } as any,
+        { userId: 'auth-user', userAgent: 'Jest-Agent/1.0' },
+      );
+
+      expect(mockPrisma.analyticsEvent.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          userId: 'auth-user',
+          userAgent: 'Jest-Agent/1.0',
+        }),
+      });
+      expect(mockPrisma.analyticsEvent.create.mock.calls[0][0].data.userId).not.toBe(
+        'other-user',
+      );
+    });
+
+    it('stores user-agent from request meta rather than the event body', async () => {
+      mockPrisma.analyticsEvent.create.mockResolvedValue({
+        id: 'evt-3',
+        eventType: 'page_view',
+      });
+
+      await service.trackEvent(
+        { eventType: 'page_view', userAgent: 'spoofed-client' } as any,
+        { userId: 'auth-user', userAgent: 'Mozilla/5.0 (real)' },
+      );
+
+      expect(mockPrisma.analyticsEvent.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          userAgent: 'Mozilla/5.0 (real)',
+        }),
+      });
+    });
+
     it('rejects non-object properties', async () => {
       await expect(
         service.trackEvent({

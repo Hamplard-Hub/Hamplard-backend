@@ -1,4 +1,4 @@
-import { IsString, IsNotEmpty, IsOptional } from 'class-validator';
+import { IsString, IsNotEmpty } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 
 export class BanUserDto {
@@ -9,13 +9,4 @@ export class BanUserDto {
     @IsString()
     @IsNotEmpty()
     reason: string;
-
-    @ApiProperty({
-        description: 'Additional notes about the ban (optional)',
-        required: false,
-        example: 'User was warned 3 times before ban',
-    })
-    @IsString()
-    @IsOptional()
-    notes?: string;
 }

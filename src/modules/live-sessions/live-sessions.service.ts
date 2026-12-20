@@ -8,7 +8,7 @@ import {
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { CreateSessionDto } from './dto/create-session.dto';
 import { UpdateSessionDto } from './dto/update-session.dto';
-import { LiveSessionStatus } from '@prisma/client';
+import { EnrollmentStatus, LiveSessionStatus, UserRole } from '@prisma/client';
 
 @Injectable()
 export class LiveSessionsService {
@@ -75,7 +75,11 @@ export class LiveSessionsService {
   async updateSession(user: any, sessionId: string, dto: UpdateSessionDto) {
     const session = await this.prisma.liveSession.findUnique({
       where: { id: sessionId },
-      include: { course: true },
+      include: {
+        course: {
+          include: { instructor: true },
+        },
+      },
     });
 
     if (!session) {
@@ -84,8 +88,7 @@ export class LiveSessionsService {
 
     if (
       session.course.instructorAddress !== user.stellarAddress &&
-      session.instructorAddress !== user.stellarAddress &&
-      session.course.instructorAddress !== user.id
+      session.course.instructor.id !== user.id
     ) {
       throw new ForbiddenException('Only the session instructor can update session details');
     }
@@ -134,9 +137,114 @@ export class LiveSessionsService {
   }
 
   /**
-   * List upcoming sessions for a course or instructor.
+   * RSVP to a live session.
+   *
+   * The capacity check and RSVP insert run inside a single serializable
+   * transaction so concurrent requests cannot overbook the session.
    */
-  async getUpcomingSessions(courseId?: string, instructorAddress?: string) {
+  async rsvpToSession(user: any, sessionId: string) {
+    try {
+      return await this.prisma.$transaction(
+        async (tx) => {
+          // Lock the session row so concurrent RSVPs serialize on capacity.
+          const lockedRows = await tx.$queryRaw<
+            Array<{ id: string; capacity: number; courseId: string }>
+          >`SELECT id, capacity, "courseId" FROM live_sessions WHERE id = ${sessionId} FOR UPDATE`;
+
+          const locked = lockedRows[0];
+          if (!locked) {
+            throw new NotFoundException('Live session not found');
+          }
+
+          // Verify enrollment
+          const enrollment = await tx.enrollment.findUnique({
+            where: {
+              studentId_courseId: {
+                studentId: user.id,
+                courseId: locked.courseId,
+              },
+            },
+          });
+
+          if (!enrollment) {
+            throw new ForbiddenException(
+              'Only enrolled students can RSVP to live sessions',
+            );
+          }
+
+          // Check capacity
+          const rsvpCount = await tx.liveSessionRsvp.count({
+            where: { sessionId },
+          });
+
+          if (rsvpCount >= locked.capacity) {
+            throw new ConflictException('Live session is full');
+          }
+
+          return tx.liveSessionRsvp.create({
+            data: {
+              sessionId,
+              studentId: user.id,
+            },
+          });
+        },
+        {
+          isolationLevel: 'Serializable',
+        },
+      );
+    } catch (error: any) {
+      if (error?.code === 'P2002') {
+        throw new ConflictException('You have already RSVPed to this live session');
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Cancel an RSVP to a live session.
+   */
+  async cancelRsvp(user: any, sessionId: string) {
+    const session = await this.prisma.liveSession.findUnique({
+      where: { id: sessionId },
+    });
+
+    if (!session) {
+      throw new NotFoundException('Live session not found');
+    }
+
+    const rsvp = await this.prisma.liveSessionRsvp.findUnique({
+      where: {
+        sessionId_studentId: {
+          sessionId,
+          studentId: user.id,
+        },
+      },
+    });
+
+    if (!rsvp) {
+      throw new NotFoundException('RSVP not found');
+    }
+
+    return this.prisma.liveSessionRsvp.delete({
+      where: {
+        sessionId_studentId: {
+          sessionId,
+          studentId: user.id,
+        },
+      },
+    });
+  }
+
+  /**
+   * List upcoming sessions for a course or instructor (paginated).
+   */
+  async getUpcomingSessions(
+    courseId?: string,
+    instructorAddress?: string,
+    user?: any,
+    page = 1,
+    limit = 20,
+  ) {
     const where: any = {
       status: { in: [LiveSessionStatus.SCHEDULED, LiveSessionStatus.RESCHEDULED] },
       scheduledAt: { gte: new Date() },
@@ -145,20 +253,110 @@ export class LiveSessionsService {
     if (courseId) where.courseId = courseId;
     if (instructorAddress) where.instructorAddress = instructorAddress;
 
-    return this.prisma.liveSession.findMany({
-      where,
-      include: { course: { select: { title: true, thumbnailUrl: true } } },
-      orderBy: { scheduledAt: 'asc' },
-    });
+    const pageNum = Math.max(1, page);
+    const pageLimit = Math.min(100, Math.max(1, limit));
+    const skip = (pageNum - 1) * pageLimit;
+
+    const [sessions, total] = await Promise.all([
+      this.prisma.liveSession.findMany({
+        where,
+        include: {
+          course: {
+            select: {
+              id: true,
+              title: true,
+              thumbnailUrl: true,
+              instructor: { select: { id: true } },
+            },
+          },
+        },
+        orderBy: { scheduledAt: 'asc' },
+        skip,
+        take: pageLimit,
+      }),
+      this.prisma.liveSession.count({ where }),
+    ]);
+
+    return {
+      data: await this.shapeSessionResponses(sessions, user),
+      meta: {
+        total,
+        page: pageNum,
+        limit: pageLimit,
+        totalPages: Math.ceil(total / pageLimit),
+      },
+    };
   }
 
-  async getSessionById(sessionId: string) {
+  async getSessionById(sessionId: string, user?: any) {
     const session = await this.prisma.liveSession.findUnique({
       where: { id: sessionId },
-      include: { course: true },
+      include: {
+        course: {
+          select: {
+            id: true,
+            title: true,
+            thumbnailUrl: true,
+            instructor: { select: { id: true } },
+          },
+        },
+      },
     });
     if (!session) throw new NotFoundException('Live session not found');
-    return session;
+    return (await this.shapeSessionResponses([session], user))[0];
+  }
+
+  private async shapeSessionResponses(sessions: any[], user?: any) {
+    const isAdmin = user?.role === UserRole.ADMIN;
+    const instructorSessionIds = new Set<string>();
+
+    for (const session of sessions) {
+      const address = user?.stellarAddress ?? user?.address;
+      if (
+        user?.id &&
+        (session.course?.instructor?.id === user.id ||
+          (address && session.instructorAddress === address))
+      ) {
+        instructorSessionIds.add(session.id);
+      }
+    }
+
+    const courseIdsNeedingEnrollment = [
+      ...new Set(
+        sessions
+          .filter((session) => !isAdmin && !instructorSessionIds.has(session.id))
+          .map((session) => session.courseId),
+      ),
+    ];
+    const enrolledCourseIds = new Set<string>();
+
+    if (user?.id && courseIdsNeedingEnrollment.length > 0) {
+      const enrollments = await this.prisma.enrollment.findMany({
+        where: {
+          studentId: user.id,
+          courseId: { in: courseIdsNeedingEnrollment },
+          status: { not: EnrollmentStatus.REFUNDED },
+        },
+        select: { courseId: true },
+      });
+      for (const enrollment of enrollments) enrolledCourseIds.add(enrollment.courseId);
+    }
+
+    return sessions.map((session) => {
+      const canViewMeetingUrl =
+        isAdmin ||
+        instructorSessionIds.has(session.id) ||
+        enrolledCourseIds.has(session.courseId);
+      const { meetingUrl, course, ...sessionSummary } = session;
+
+      return {
+        ...sessionSummary,
+        ...(canViewMeetingUrl ? { meetingUrl } : {}),
+        course: course
+          ? { id: course.id, title: course.title, thumbnailUrl: course.thumbnailUrl }
+          : null,
+      };
+    });
   }
 
   /**

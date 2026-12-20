@@ -11,6 +11,16 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+// ------------------------------------------------------------
+// INDEXING CONVENTIONS (issue #341)
+// Hot queries that filter on several columns get a composite @@index whose
+// column order follows the query: equality columns first, then the range /
+// ORDER BY column (e.g. notifications `(userId, read, createdAt)`). A
+// composite index also serves queries on its leading column(s), so a
+// separate single-column index on that prefix is only kept where it already
+// existed. Each composite index carries a comment naming the query it backs.
+// ------------------------------------------------------------
+
 // ============================================================
 // ENUMS
 // ============================================================
@@ -65,6 +75,7 @@ enum AssignmentStatus {
 enum NotificationType {
   COURSE_APPROVED
   COURSE_REJECTED
+  COURSE_PRICE_DROP
   ENROLLMENT_CONFIRMED
   LESSON_UNLOCKED
   ASSIGNMENT_SUBMITTED
@@ -78,8 +89,10 @@ enum NotificationType {
   LIVE_SESSION_REMINDER // for scheduled live sessions
   DISPUTE_FILED
   DISPUTE_RESOLVED
+  KYC_SUBMITTED         // for admins
   KYC_APPROVED
   KYC_REJECTED
+  KYC_REVOKED
   PAYOUT_PROCESSED
   PAYOUT_SCHEDULED
   REFUND_REQUESTED
@@ -88,6 +101,8 @@ enum NotificationType {
   REFUND_PROCESSED
   REFERRAL_REWARD_ISSUED
   COURSE_INTEREST_REMINDER
+  COURSE_ANNOUNCEMENT   // instructor announcement to enrolled students
+  COURSE_SUBMITTED_FOR_REVIEW // for admins
 }
 
 enum RefundStatus {
@@ -120,6 +135,7 @@ enum KycStatus {
   UNDER_REVIEW
   APPROVED
   REJECTED
+  REVOKED
 }
 
 enum KycDocumentType {
@@ -263,6 +279,8 @@ model User {
   avatarUrl      String?
   role           UserRole  @default(STUDENT)
   isVerified     Boolean   @default(false)
+  // Partial uniqueness for active verified accounts is enforced by the
+  // users_active_verified_phone_key SQL migration (not expressible in Prisma 5).
   phoneNumber    String?
   phoneCountryCode String?
   isPhoneVerified Boolean  @default(false)
@@ -270,6 +288,7 @@ model User {
   isBanned       Boolean   @default(false)
   bannedAt       DateTime?
   banReason      String?
+  banNotes       String?
   isSuspended    Boolean   @default(false)
   suspendedAt    DateTime?
   suspendedUntil DateTime?
@@ -278,6 +297,9 @@ model User {
   twoFactorEnabled       Boolean   @default(false)
   twoFactorEnabledAt     DateTime?
   twoFactorRecoveryCodes String[]  @default([])
+  // Issues #74/#75 — account lifecycle
+  deactivatedAt  DateTime?  // set while the account is voluntarily deactivated
+  deletedAt      DateTime?  // set once the account has been anonymised (irreversible)
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 
@@ -292,13 +314,14 @@ model User {
   quizAttempts        QuizAttempt[]
   quizSessions        QuizSession[]
   payouts             Payout[]              @relation("Payouts")
-  reportsFiled        AbuseReport[]         @relation("ReportsFiled")
-  reportsHandled      AbuseReport[]         @relation("ReportsHandled")
+  reportsFiled        ModerationFlag[]      @relation("ReportsFiled")
+  reportsHandled      ModerationFlag[]      @relation("ReportsHandled")
   reviews             CourseReview[]
   discussionComments  DiscussionComment[]
   fraudFlags          EnrollmentFraudFlag[] @relation("StudentFraudFlags")
   fraudReviewed       EnrollmentFraudFlag[] @relation("FraudReviewedBy")
   refundRequests      Refund[]
+  refundReviews       Refund[]              @relation("RefundReviewer")
   bundlesCreated      Bundle[]              @relation("InstructorBundles")
   bundleEnrollments   BundleEnrollment[]
   invoices            Invoice[]
@@ -311,6 +334,7 @@ model User {
   payoutSchedule      PayoutSchedule?       @relation("PayoutSchedule")
   referralCode        ReferralCode?
   referralsMade       Referral[]            @relation("ReferralsMade")
+  announcementsCreated Announcement[]       @relation("AnnouncementsCreated")
   referralReceived    Referral?             @relation("ReferredBy")
   referralRewards     ReferralReward[]      @relation("ReferralRewards")
   deviceTokens        NotificationDeviceToken[]
@@ -327,12 +351,16 @@ model User {
   courseDrafts        CourseDraft[]         @relation("InstructorCourseDrafts")
   refreshTokens       RefreshToken[]
   learningPathsCreated LearningPath[]       @relation("LearningPathCreator")
+  learningPathEnrollments  LearningPathEnrollment[]
+  learningPathCertificates LearningPathCertificate[]
   phoneOtps            PhoneOtp[]           @relation("UserPhoneOtps")
   sessions            Session[]             @relation("UserSessions")
   badgesEarned        StudentBadge[]
   dataExportJobs      DataExportJob[]       @relation("DataExportRequester")
   courseBackups       CourseBackup[]        @relation("CourseBackupRequester")
   leaderboardSnapshots LeaderboardSnapshot[]
+  payments            Payment[]
+  liveSessionRsvps     LiveSessionRsvp[]     @relation("UserLiveSessionRsvps")
 
   @@map("users")
 }
@@ -353,6 +381,8 @@ model RefreshToken {
 
   @@index([familyId])
   @@index([userId])
+  @@index([expiresAt])
+  @@index([revokedAt])
   @@map("refresh_tokens")
 }
 
@@ -384,6 +414,8 @@ model Session {
   id           String    @id @default(uuid())
   userId       String
   jti          String    @unique // matches the `jti` claim embedded in the JWT
+  familyId     String?
+  refreshFamilyId String?
   deviceLabel  String?   // parsed friendly label, e.g. "Chrome on Windows"
   userAgent    String?
   ipAddress    String?
@@ -396,6 +428,10 @@ model Session {
   user User @relation("UserSessions", fields: [userId], references: [id])
 
   @@index([userId])
+  @@index([familyId])
+  @@index([refreshFamilyId])
+  @@index([expiresAt])
+  @@index([revokedAt])
   @@map("sessions")
 }
 
@@ -420,6 +456,8 @@ model Course {
   totalReviews        Int          @default(0)
   txHash              String?      // on-chain registration tx
   approvedAt          DateTime?
+  rejectionReason     String?      // latest admin rejection feedback; cleared on resubmission (#444)
+  rejectedAt          DateTime?
   createdAt           DateTime     @default(now())
   updatedAt           DateTime     @updatedAt
 
@@ -443,6 +481,7 @@ model Course {
   dripConfig    CourseDripConfig?
   backups       CourseBackup[]
   leaderboardSnapshots LeaderboardSnapshot[]
+  announcements Announcement[]
 
   @@map("courses")
 }
@@ -459,6 +498,24 @@ model CourseSearchTerm {
   @@index([searchCount])
   @@index([lastSearchedAt])
   @@map("course_search_terms")
+}
+
+model Announcement {
+  id        String   @id @default(uuid())
+  courseId  String
+  createdById String
+  title     String
+  content   String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  course    Course @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  createdBy User   @relation("AnnouncementsCreated", fields: [createdById], references: [id], onDelete: Cascade)
+
+  @@index([courseId])
+  @@index([createdAt])
+  @@map("announcements")
 }
 
 model CourseModule {
@@ -484,11 +541,17 @@ model Lesson {
   type         LessonType  @default(VIDEO)
   videoUrl     String?     // URL to video file (S3 / local)
   videoDuration Int?       // seconds
+  videoRenditions Json?    // transcoded renditions keyed by preset, e.g. { "720p": { originUrl, cdnUrl, width, height } }
+  quizDurationMinutes Int  @default(15)
   thumbnailUrl String?     // URL to auto-generated or manually set thumbnail
   content      String?     // for TEXT type lessons
   resourceUrl  String?     // downloadable resource
   position     Int         // ordering within the module
   isFree       Boolean     @default(false) // preview lesson
+  // Quiz grading & attempt policy (#236, #238) — enforced server-side only
+  passThreshold          Int  @default(70) // pass percentage (0-100)
+  maxAttempts            Int? // null = unlimited attempts
+  attemptCooldownMinutes Int  @default(0)  // wait between attempts, 0 = none
   createdAt    DateTime    @default(now())
   updatedAt    DateTime    @updatedAt
 
@@ -560,6 +623,7 @@ model QuizSession {
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
+  // Auto-submit sweeper: `WHERE status = IN_PROGRESS AND expiresAt <= now`.
   @@index([status, expiresAt])
   @@index([lessonId])
   @@map("quiz_sessions")
@@ -605,12 +669,27 @@ model Enrollment {
   studentId       String
   courseId        String
   amountPaid      Decimal          // USDC paid
-  txHash          String?          // on-chain enrollment tx
-  status          EnrollmentStatus @default(ACTIVE)
-  progressPercent Int              @default(0)  // 0-100
-  completedAt     DateTime?
-  enrolledAt      DateTime         @default(now())
-  updatedAt       DateTime         @updatedAt
+  platformFeePercent Int           @default(20) // Fee snapshot at enrollment time
+  // Pricing snapshot captured when the enrollment is verified (#332/#333/#334) so
+  // reports and payouts never change retroactively with course edits.
+  listPrice         Decimal?       // course list price at purchase
+  platformFeeAmount Decimal?       // platform fee in USDC at purchase
+  discountAmount    Decimal        @default(0) // listPrice - (amountPaid - taxAmount), never negative
+  discountSource    String?        // COUPON | REFERRAL | BUNDLE | null
+  txHash            String?        // on-chain enrollment tx
+  status            EnrollmentStatus @default(ACTIVE)
+  progressPercent   Int            @default(0)  // 0-100
+  completedAt       DateTime?
+  enrolledAt        DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+  couponDiscount    Decimal        @default(0)
+  referralDiscount  Decimal        @default(0)
+  taxRegion         String?
+  taxRatePercent    Decimal?
+  taxAmount         Decimal        @default(0) // tax portion of amountPaid
+  couponId          String?
+  referralRewardId  String?
+  checkoutQuoteId   String?        @unique
 
   // Relations
   student        User                 @relation(fields: [studentId], references: [id])
@@ -622,7 +701,62 @@ model Enrollment {
   dripUnlocks    EnrollmentLessonUnlock[]
 
   @@unique([studentId, courseId])
+  // Drip re-sync and enrolled-viewer checks filter a course's enrollments
+  // by status (`WHERE courseId = ? AND status [IN] ...`).
+  @@index([courseId, status])
+  // "My courses" lists a student's enrollments newest first.
+  @@index([studentId, enrolledAt])
   @@map("enrollments")
+}
+
+// Issue #333: Server-priced, HMAC-signed, short-lived checkout quote.
+// Created by POST /checkout/quote and consumed exactly once when the
+// enrollment is registered — the on-chain amount must equal `total`.
+model CheckoutQuote {
+  id               String    @id @default(uuid())
+  studentId        String
+  courseId         String
+  currency         String    @default("USDC")
+  listPrice        Decimal
+  couponId         String?
+  couponCode       String?
+  couponDiscount   Decimal   @default(0)
+  referralRewardId String?
+  referralDiscount Decimal   @default(0)
+  subtotal         Decimal   // listPrice - discounts
+  taxRegion        String
+  taxRatePercent   Decimal
+  taxAmount        Decimal
+  total            Decimal   // amount the student must pay on-chain
+  signature        String    // HMAC over the priced fields — detects tampering
+  expiresAt        DateTime
+  consumedAt       DateTime?
+  enrollmentId     String?   @unique
+  createdAt        DateTime  @default(now())
+
+  // Enrollment looks up the caller's live quotes for a course.
+  @@index([studentId, courseId])
+  @@index([expiresAt])
+  @@map("checkout_quotes")
+}
+
+// Issue #240: Payment receipt — one per on-chain transaction.
+// Prevents txHash reuse and ensures consistent amountPaid across all enrollments.
+model Payment {
+  id               String             @id @default(uuid())
+  txHash           String             @unique
+  studentId        String
+  amountPaid       Decimal            // USDC verified from on-chain transaction
+  paymentType      String             @default("ENROLLMENT") // ENROLLMENT | BUNDLE | REFUND
+  verifiedAt       DateTime           @default(now())
+  createdAt        DateTime           @default(now())
+
+  // Relations
+  student         User                @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@index([studentId])
+  @@index([txHash])
+  @@map("payments")
 }
 
 model CourseDripConfig {
@@ -659,6 +793,11 @@ model EnrollmentLessonUnlock {
   isOverridden Boolean   @default(false)
   overriddenBy String?
   notifiedAt   DateTime?
+  // Issue #461 — notification attempt tracking so persistently failing rows
+  // (e.g. deleted users) are skipped after N failures instead of being
+  // re-selected on every cron tick.
+  notificationAttempts      Int       @default(0)
+  lastNotificationAttemptAt DateTime?
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
 
@@ -668,6 +807,11 @@ model EnrollmentLessonUnlock {
   @@unique([enrollmentId, lessonId])
   @@index([enrollmentId])
   @@index([unlockAt])
+  // Drip notifier cron: `WHERE unlockAt <= now AND notifiedAt IS NULL`.
+  @@index([unlockAt, notifiedAt])
+  // Issue #461 — notifier cron query that also filters out exhausted rows:
+  // `WHERE notifiedAt IS NULL AND notificationAttempts < N AND unlockAt <= now`.
+  @@index([notifiedAt, notificationAttempts, unlockAt])
   @@map("enrollment_lesson_unlocks")
 }
 
@@ -726,6 +870,7 @@ model Certificate {
   course    Course            @relation(fields: [courseId], references: [id])
   share     CertificateShare?
 
+  @@unique([studentId, courseId])
   @@index([revokedById])
   @@map("certificates")
 }
@@ -777,6 +922,8 @@ model ChainEvent {
   processed  Boolean  @default(false)
   processedAt DateTime?
   handlerError String?
+  attemptCount Int      @default(0)
+  retryAt     DateTime?
   createdAt  DateTime @default(now())
 
   // Relations
@@ -785,6 +932,9 @@ model ChainEvent {
   @@index([courseId])
   @@index([eventName])
   @@index([processed])
+  @@index([processed, retryAt, attemptCount])
+  // Event replay / reconciliation scans events by ledger range.
+  @@index([ledger])
   @@unique([txHash, eventIndex])
   @@map("chain_events")
 }
@@ -815,6 +965,9 @@ model Notification {
   data      Json?
   read      Boolean          @default(false)
   emailSent Boolean          @default(false)
+  // Set when the notification was delivered as an individual email by
+  // notifyUser(), so the daily digest skips it and avoids duplicates (#455).
+  emailedAt DateTime?
   createdAt DateTime         @default(now())
 
   // Relations
@@ -822,6 +975,9 @@ model Notification {
 
   @@index([userId])
   @@index([read])
+  // Inbox list (`WHERE userId = ? [AND read = ?] ORDER BY createdAt DESC`),
+  // unread badge count and mark-all-read all lead with (userId, read).
+  @@index([userId, read, createdAt])
   @@map("notifications")
 }
 
@@ -943,6 +1099,7 @@ model LiveSession {
   updatedAt         DateTime          @updatedAt
 
   course            Course            @relation(fields: [courseId], references: [id])
+  rsvps             LiveSessionRsvp[]
 
   @@index([courseId])
   @@index([instructorAddress])
@@ -1033,6 +1190,8 @@ model CouponRedemption {
   user   User   @relation("CouponRedemptions", fields: [userId], references: [id])
 
   @@unique([couponId, userId, courseId])
+  // Redemption history: `WHERE couponId = ? ORDER BY redeemedAt DESC`.
+  @@index([couponId, redeemedAt])
   @@map("coupon_redemptions")
 }
 
@@ -1073,6 +1232,7 @@ model KycSubmission {
   documentType   KycDocumentType
   documentUrl    String          // uploaded file path / URL
   additionalUrl  String?         // second document (e.g. selfie)
+  notes          String?         // submitter-supplied notes captured at submission time
   status         KycStatus       @default(PENDING)
   adminNotes     String?
   reviewedById   String?
@@ -1089,7 +1249,12 @@ model KycSubmission {
   @@map("kyc_submissions")
 }
 
-model AbuseReport {
+// Issue #459: the legacy `AbuseReport` model (table `abuse_reports`, served by
+// the removed `/reports` controller) has been consolidated into the single
+// moderation flag queue below. Historical rows were copied into
+// `moderation_flags` by the migration that introduced this model; the
+// `abuse_reports` table is dropped once the copy is verified.
+model ModerationFlag {
   id             String           @id @default(uuid())
   reporterId     String
   targetType     ReportTargetType
@@ -1101,6 +1266,8 @@ model AbuseReport {
   resolvedById   String?
   resolutionNote String?
   resolvedAt     DateTime?
+  // Set when the row was migrated from the legacy `abuse_reports` table (#459).
+  legacyReportId String?          @unique
   createdAt      DateTime         @default(now())
   updatedAt      DateTime         @updatedAt
 
@@ -1111,7 +1278,9 @@ model AbuseReport {
   @@index([targetType, targetId])
   @@index([status])
   @@index([reporterId])
-  @@map("abuse_reports")
+  // Moderation queue: `WHERE status IN (...) ORDER BY createdAt`.
+  @@index([status, createdAt])
+  @@map("moderation_flags")
 }
 
 model CourseReview {
@@ -1248,6 +1417,7 @@ model DiscussionComment {
 
   @@index([discussionId])
   @@index([authorId])
+  @@index([flaggedCount])
   @@map("discussion_comments")
 }
 
@@ -1288,6 +1458,8 @@ model Refund {
   isPartial       Boolean      @default(false)
   status          RefundStatus @default(PENDING)
   adminNote       String?
+  reviewedById    String?
+  reviewedAt      DateTime?
   txHash          String?      // on-chain refund transaction, set once processed
   processedAt     DateTime?
   createdAt       DateTime     @default(now())
@@ -1296,10 +1468,14 @@ model Refund {
   // Relations
   enrollment Enrollment @relation(fields: [enrollmentId], references: [id])
   student    User       @relation(fields: [studentId], references: [id])
+  reviewedBy User?      @relation("RefundReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
 
   @@index([enrollmentId])
   @@index([studentId])
   @@index([status])
+  // Duplicate-request guard: `WHERE enrollmentId = ? AND status IN (...)`.
+  @@index([enrollmentId, status])
+  @@index([reviewedById])
   @@map("refunds")
 }
 
@@ -1341,7 +1517,7 @@ model BundleEnrollment {
   bundleId   String
   studentId  String
   amountPaid Decimal  // USDC
-  txHash     String?  // on-chain bundle purchase tx
+  txHash     String?  @unique // on-chain bundle purchase tx — unique per issue #240
   enrolledAt DateTime @default(now())
 
   // Relations
@@ -1368,6 +1544,8 @@ model Invoice {
   student    User       @relation(fields: [studentId], references: [id])
   course     Course     @relation(fields: [courseId], references: [id])
 
+  // "My invoices": `WHERE studentId = ? ORDER BY issuedAt DESC`.
+  @@index([studentId, issuedAt])
   @@map("invoices")
 }
 
@@ -1510,6 +1688,7 @@ enum AuditAction {
   // KYC
   KYC_APPROVED
   KYC_REJECTED
+  KYC_REVOKED
 
   // Disputes
   DISPUTE_RESOLVED
@@ -1522,14 +1701,17 @@ enum AuditAction {
   REFUND_PROCESSED
 
   // Payouts
+  PAYOUT_CREATED
   PAYOUT_PROCESSED
   PAYOUT_SCHEDULED
+  PAYOUT_STATUS_CHANGED
 
   // Coupons
   COUPON_CREATED
+  COUPON_UPDATED
   COUPON_DEACTIVATED
 
-  // Abuse reports
+  // Moderation flags (consolidated abuse reports, issue #459)
   REPORT_RESOLVED
   REPORT_DISMISSED
 
@@ -1542,6 +1724,11 @@ enum AuditAction {
   TAG_UPDATED
   TAG_DELETED
   TAG_MERGED
+
+  // Certificates
+  CERTIFICATE_ISSUED
+  CERTIFICATE_REVOKED
+  CERTIFICATE_TX_HASH_UPDATED
 
   // Generic admin note
   ADMIN_MANUAL_NOTE
@@ -1556,7 +1743,9 @@ enum AuditTargetType {
   PAYOUT
   COUPON
   ABUSE_REPORT
+  MODERATION_FLAG
   TAG
+  CERTIFICATE
 }
 
 model AdminAuditLog {
@@ -1726,8 +1915,10 @@ model LearningPath {
   updatedAt    DateTime           @updatedAt
 
   // Relations
-  createdBy User                 @relation("LearningPathCreator", fields: [createdById], references: [id])
-  courses   LearningPathCourse[]
+  createdBy    User                 @relation("LearningPathCreator", fields: [createdById], references: [id])
+  courses      LearningPathCourse[]
+  enrollments  LearningPathEnrollment[]
+  certificates LearningPathCertificate[]
 
   @@index([status])
   @@index([createdById])
@@ -1749,6 +1940,41 @@ model LearningPathCourse {
   @@index([pathId])
   @@index([courseId])
   @@map("learning_path_courses")
+}
+
+// A path the student has started. Course access still comes from Enrollment.
+model LearningPathEnrollment {
+  id          String    @id @default(uuid())
+  studentId   String
+  pathId      String
+  enrolledAt  DateTime  @default(now())
+  completedAt DateTime? // set when the path certificate is issued
+
+  // Relations
+  student User         @relation(fields: [studentId], references: [id])
+  path    LearningPath @relation(fields: [pathId], references: [id], onDelete: Cascade)
+
+  @@unique([studentId, pathId])
+  // "My paths" lists a student's started paths newest first.
+  @@index([studentId, enrolledAt])
+  @@index([pathId])
+  @@map("learning_path_enrollments")
+}
+
+model LearningPathCertificate {
+  id        String   @id
+  studentId String
+  pathId    String?  // null once the path is deleted; the certificate is kept
+  pathTitle String   // title at the time of issue
+  issuedAt  DateTime @default(now())
+
+  // Relations
+  student User          @relation(fields: [studentId], references: [id])
+  path    LearningPath? @relation(fields: [pathId], references: [id], onDelete: SetNull)
+
+  @@unique([studentId, pathId])
+  @@index([pathId])
+  @@map("learning_path_certificates")
 }
 
 // ============================================================
@@ -1888,4 +2114,55 @@ model CronJobRun {
   @@index([startedAt])
   @@index([status])
   @@map("cron_job_runs")
+}
+
+// ============================================================
+// LIVE SESSIONS — RSVPs
+// ============================================================
+
+model LiveSessionRsvp {
+  id        String      @id @default(uuid())
+  sessionId String
+  studentId String
+  rsvpedAt  DateTime    @default(now())
+
+  // Relations
+  session   LiveSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  student   User        @relation("UserLiveSessionRsvps", fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, studentId])
+  @@index([sessionId])
+  @@index([studentId])
+  @@map("live_session_rsvps")
+}
+
+// ============================================================
+// UPLOADS & CDN — Persistence for Invalidation & Virus Scanning
+// ============================================================
+
+model CdnInvalidationRequest {
+  id          String    @id @default(uuid())
+  paths       String    // JSON stringified array of paths
+  status      String    @default("pending") // pending | completed | failed
+  requestedAt DateTime  @default(now())
+  completedAt DateTime?
+  error       String?
+
+  @@index([status])
+  @@index([requestedAt])
+  @@map("cdn_invalidation_requests")
+}
+
+model FileScanResult {
+  id          String    @id @default(uuid())
+  fileId      String    @unique
+  status      String    @default("pending") // pending | scanning | clean | infected | error
+  startedAt   DateTime  @default(now())
+  completedAt DateTime?
+  details     String?
+  attempts    Int       @default(1)
+
+  @@index([fileId])
+  @@index([status])
+  @@map("file_scan_results")
 }

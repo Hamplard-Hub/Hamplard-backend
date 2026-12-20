@@ -1,16 +1,26 @@
 import {
   Injectable, NotFoundException, ForbiddenException,
-  ConflictException, Logger,
+  ConflictException, BadRequestException, Logger,
 } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { ConfigService } from '@nestjs/config';
 import { NotificationsService } from '../notifications/notifications.service';
 import { FeeCalculatorService } from '../billing/fee-calculator.service';
 import { SearchService, CourseSearchDocument } from '../search/search.service';
 import { CacheService } from '../../common/cache/cache.service';
-import { CourseStatus, NotificationType } from '@prisma/client';
+import { CdnService } from '../uploads/cdn.service';
+import { CourseStatus, NotificationType, UserRole, AuditAction, AuditTargetType, EnrollmentStatus } from '@prisma/client';
 import { CreateCourseDto } from './dto/create-course.dto';
 import { UpdateCourseDto } from './dto/update-course.dto';
 import { SetPrerequisitesDto } from './dto/set-prerequisites.dto';
+import { ManualCourseStatus } from './dto/change-course-status.dto';
+
+/** Authenticated caller as attached to the request by JwtStrategy. */
+export interface CourseActor {
+  id: string;
+  stellarAddress?: string | null;
+  role: UserRole;
+}
 
 @Injectable()
 export class CoursesService {
@@ -22,6 +32,8 @@ export class CoursesService {
     private readonly feeCalculator: FeeCalculatorService,
     private readonly searchService: SearchService,
     private readonly cache: CacheService,
+    private readonly config: ConfigService,
+    private readonly cdn: CdnService,
   ) {}
 
   /** Issue #92 — invalidate cached course listings/categories on content updates. */
@@ -32,6 +44,50 @@ export class CoursesService {
     ]);
   }
 
+  /** Notify every current wishlist entry once when a course's price decreases. */
+  private async notifyWishlistersOfPriceDrop(
+    courseId: string,
+    courseTitle: string,
+    previousPrice: number,
+    currentPrice: number,
+  ): Promise<void> {
+    if (currentPrice >= previousPrice) return;
+
+    const wishlistItems = await this.prisma.wishlistItem.findMany({
+      where: { courseId },
+      select: { studentId: true },
+    });
+
+    await Promise.all(
+      wishlistItems.map(({ studentId }) =>
+        this.notifications.notifyUser(
+          studentId,
+          NotificationType.COURSE_PRICE_DROP,
+          'A wishlisted course is now cheaper',
+          `The price of "${courseTitle}" dropped from ${previousPrice} to ${currentPrice}.`,
+          { courseId, previousPrice, currentPrice },
+        ),
+      ),
+    );
+  }
+
+  /**
+   * Issue #241 — only the course's instructor (matched by stellarAddress or id
+   * against `instructorAddress`) or an ADMIN may mutate a course.
+   */
+  assertCourseOwner(course: { instructorAddress: string }, user: CourseActor): void {
+    if (user.role === UserRole.ADMIN) return;
+
+    const isOwner =
+      (!!user.stellarAddress && user.stellarAddress === course.instructorAddress) ||
+      user.id === course.instructorAddress;
+
+    if (!isOwner) {
+      throw new ForbiddenException('Only the course instructor or an admin can modify this course');
+    }
+  }
+
+  // ----------------------------------------------------------
   // -----------------------------------------------------
   // CREATE
   // -----------------------------------------------------
@@ -42,10 +98,16 @@ export class CoursesService {
    * On submission, status becomes PENDING and admin is notified.
    *
    * Does NOT index into search — only ACTIVE courses are searchable.
+   * 
+   * Issue #242: Platform fee is set from config (not from instructor DTO).
+   * Only admins can override via setPlatformFee().
    */
   async create(instructorId: string, instructorAddress: string, dto: CreateCourseDto) {
     const existing = await this.prisma.course.findUnique({ where: { id: dto.courseId } });
     if (existing) throw new ConflictException(`Course ID ${dto.courseId} already exists`);
+
+    // Get platform fee from config (default 20%)
+    const platformFeePercent = Number(this.config.get('PLATFORM_FEE_PERCENT', 20));
 
     const course = await this.prisma.course.create({
       data: {
@@ -59,7 +121,7 @@ export class CoursesService {
         thumbnailUrl:       dto.thumbnailUrl,
         previewVideoUrl:    dto.previewVideoUrl,
         price:              dto.price,
-        platformFeePercent: dto.platformFeePercent ?? 20,
+        platformFeePercent: platformFeePercent,
         status:             CourseStatus.DRAFT,
       },
     });
@@ -77,8 +139,13 @@ export class CoursesService {
    * Instructor submits a DRAFT course for admin review → PENDING.
    * Called after the instructor has also registered the course on-chain.
    */
-  async submitForReview(courseId: string, instructorId: string, txHash?: string) {
-    const course = await this.findOne(courseId, { isAdmin: true });
+  async submitForReview(courseId: string, user: CourseActor, txHash?: string) {
+    const course = await this.prisma.course.findUnique({
+      where: { id: courseId },
+      include: { instructor: true },
+    });
+    if (!course) throw new NotFoundException(`Course ${courseId} not found`);
+    this.assertCourseOwner(course, user);
 
     if (course.status !== CourseStatus.DRAFT) {
       throw new ForbiddenException('Only DRAFT courses can be submitted for review');
@@ -86,11 +153,25 @@ export class CoursesService {
 
     const updated = await this.prisma.course.update({
       where: { id: courseId },
-      data: { status: CourseStatus.PENDING, txHash: txHash ?? course.txHash },
+      data: {
+        status: CourseStatus.PENDING,
+        txHash: txHash ?? course.txHash,
+        // Issue #444: feedback from a previous rejection must not carry over
+        // into the new review round.
+        rejectionReason: null,
+        rejectedAt: null,
+      },
     });
 
-    // Notify all admins (simplified — notify the single admin address)
     this.logger.log(`Course ${courseId} submitted for review`);
+
+    // Issue #338 — notify every admin that a course is waiting for review
+    await this.notifications.notifyAdmins(
+      NotificationType.COURSE_SUBMITTED_FOR_REVIEW,
+      'Course submitted for review',
+      `"${course.title}" by ${course.instructor?.name ?? 'an instructor'} is awaiting review`,
+      { courseId, instructorId: course.instructor?.id, instructorAddress: course.instructorAddress },
+    );
     return updated;
   }
 
@@ -98,7 +179,7 @@ export class CoursesService {
   // APPROVE / REJECT (admin)
   // -----------------------------------------------------
 
-  async approve(courseId: string, adminId: string) {
+  async approve(courseId: string, adminId: string, ipAddress?: string) {
     const course = await this.findOne(courseId, { isAdmin: true });
     if (course.status !== CourseStatus.PENDING) {
       throw new ForbiddenException('Only PENDING courses can be approved');
@@ -106,7 +187,8 @@ export class CoursesService {
 
     const updated = await this.prisma.course.update({
       where: { id: courseId },
-      data: { status: CourseStatus.ACTIVE, approvedAt: new Date() },
+      // Rejection feedback is internal to the review loop; never publish it.
+      data: { status: CourseStatus.ACTIVE, approvedAt: new Date(), rejectionReason: null, rejectedAt: null },
     });
 
     // Index the approved course into the search engine
@@ -126,20 +208,34 @@ export class CoursesService {
       );
     }
 
+    // Audit log
+    await this.prisma.adminAuditLog.create({
+      data: {
+        actorId: adminId,
+        action: AuditAction.COURSE_APPROVED,
+        targetType: AuditTargetType.COURSE,
+        targetId: courseId,
+        metadata: { courseTitle: course.title, instructorAddress: course.instructorAddress },
+        ipAddress,
+      },
+    });
+
     this.logger.log(`Course approved: ${courseId}`);
     await this.invalidateCourseCaches();
     return updated;
   }
 
-  async reject(courseId: string, adminId: string, reason: string) {
+  async reject(courseId: string, adminId: string, reason: string, ipAddress?: string) {
     const course = await this.findOne(courseId, { isAdmin: true });
     if (course.status !== CourseStatus.PENDING) {
       throw new ForbiddenException('Only PENDING courses can be rejected');
     }
 
+    // Issue #444: persist the feedback so the instructor can still read it in
+    // the course detail after the notification is gone.
     const updated = await this.prisma.course.update({
       where: { id: courseId },
-      data: { status: CourseStatus.DRAFT },
+      data: { status: CourseStatus.DRAFT, rejectionReason: reason, rejectedAt: new Date() },
     });
 
     const instructor = await this.prisma.user.findUnique({
@@ -154,6 +250,18 @@ export class CoursesService {
         { courseId, reason },
       );
     }
+
+    // Audit log
+    await this.prisma.adminAuditLog.create({
+      data: {
+        actorId: adminId,
+        action: AuditAction.COURSE_REJECTED,
+        targetType: AuditTargetType.COURSE,
+        targetId: courseId,
+        metadata: { courseTitle: course.title, instructorAddress: course.instructorAddress, reason },
+        ipAddress,
+      },
+    });
 
     await this.invalidateCourseCaches();
     return updated;
@@ -171,8 +279,13 @@ export class CoursesService {
     search?: string;
     page?: number;
     limit?: number;
+    /** Sort by creation date; `asc` = oldest first (admin review queue, issue #445). */
+    sortOrder?: 'asc' | 'desc';
   }) {
-    const { category, level, status, instructorAddress, search, page = 1, limit = 20 } = filters;
+    const {
+      category, level, status, instructorAddress, search,
+      page = 1, limit = 20, sortOrder = 'desc',
+    } = filters;
 
     const where: any = {};
     if (category)          where.category = category;
@@ -193,7 +306,9 @@ export class CoursesService {
           instructor: { select: { name: true, stellarAddress: true, avatarUrl: true } },
           _count:     { select: { enrollments: true } },
         },
-        orderBy: { createdAt: 'desc' },
+        // `id` tiebreaker keeps page boundaries stable when createdAt values collide,
+        // so consecutive pages never duplicate or skip rows.
+        orderBy: [{ createdAt: sortOrder }, { id: sortOrder }],
         skip: (page - 1) * limit,
         take: limit,
       }),
@@ -214,12 +329,12 @@ export class CoursesService {
    */
   async findOne(
     id: string,
-    viewer?: { userId?: string; stellarAddress?: string; isAdmin?: boolean },
+    viewer?: { userId?: string; stellarAddress?: string; isAdmin?: boolean; role?: string },
   ) {
     const course = await this.prisma.course.findUnique({
       where: { id },
       include: {
-        instructor: { select: { name: true, stellarAddress: true, avatarUrl: true, bio: true } },
+        instructor: { select: { id: true, name: true, stellarAddress: true, avatarUrl: true, bio: true } },
         modules: {
           orderBy: { position: 'asc' },
           include: {
@@ -232,30 +347,74 @@ export class CoursesService {
     if (!course) throw new NotFoundException(`Course ${id} not found`);
 
     const isOwner =
-      !!viewer?.stellarAddress && viewer.stellarAddress === course.instructorAddress;
-    const isAdmin = !!viewer?.isAdmin;
+      (!!viewer?.stellarAddress && viewer.stellarAddress === course.instructorAddress) ||
+      (!!viewer?.userId && (viewer.userId === (course as any).instructorId || viewer.userId === (course as any).instructor?.id));
+    const isAdmin = !!viewer?.isAdmin || viewer?.role === UserRole.ADMIN || viewer?.role === 'ADMIN';
 
-    // Hide non-ACTIVE courses from everyone except the owner and admins.
-    if (course.status !== CourseStatus.ACTIVE && !isOwner && !isAdmin) {
+    // Owners and admins always get the full view (with signed media URLs).
+    if (isOwner || isAdmin) {
+      return this.withLessonMedia(course, () => true);
+    }
+
+    if (course.status !== CourseStatus.ACTIVE) {
+      // Paused/archived courses are delisted but stay accessible to students
+      // who already enrolled (#331). Every other non-ACTIVE course is hidden.
+      const isDelisted =
+        course.status === CourseStatus.PAUSED || course.status === CourseStatus.ARCHIVED;
+      if (isDelisted && (await this.isEnrolled(course.id, viewer))) {
+        return course;
+      }
       throw new NotFoundException(`Course ${id} not found`);
     }
 
-    // Owners and admins always get the full view.
-    if (isOwner || isAdmin) {
-      return course;
-    }
-
     // Enrolled students get the full curriculum.
+    // Enrolled students get the full curriculum. Paid lesson videos are only
+    // handed out (as short-lived signed URLs) by GET /lessons/:id, after the
+    // drip schedule check — issue #335.
     const isEnrolled = await this.isEnrolled(course.id, viewer);
     if (isEnrolled) {
-      return course;
+      return this.withLessonMedia(course, (lesson) => !!lesson.isFree);
     }
 
     // Anonymous / non-enrolled callers: return a curriculum outline.
     return this.toPublicOutline(course);
   }
 
-  /** Returns true when the viewer has an active enrollment in the course. */
+  async findOneForViewer(id: string, userId?: string, role?: UserRole) {
+    return this.findOne(id, { userId, isAdmin: role === UserRole.ADMIN });
+  }
+
+  /**
+   * Public checkout fee/tax breakdown.
+   *
+   * Issue #441: only ACTIVE (purchasable) courses are visible here. The status
+   * is part of the query itself, so DRAFT/PENDING/PAUSED/ARCHIVED courses get
+   * the same 404 as unknown ids — callers cannot tell them apart, and the
+   * title/price of unpublished courses never leaves the database. Owners and
+   * admins have no use for a checkout quote on a course nobody can buy, so no
+   * ownership bypass is offered.
+   */
+  async getCheckoutBreakdown(courseId: string, region?: string) {
+    const course = await this.prisma.course.findFirst({
+      where: { id: courseId, status: CourseStatus.ACTIVE },
+      select: { id: true, title: true, price: true, platformFeePercent: true },
+    });
+    if (!course) throw new NotFoundException(`Course ${courseId} not found`);
+
+    return {
+      courseId: course.id,
+      courseTitle: course.title,
+      // computeBreakdown is async (DB-backed tax rates); without the await the
+      // spread copied nothing and checkout returned no fee/tax fields.
+      ...(await this.feeCalculator.computeBreakdown({
+        coursePrice: Number(course.price),
+        platformFeePercent: course.platformFeePercent,
+        region,
+      })),
+    };
+  }
+
+  /** Returns true when the viewer has an active or completed enrollment in the course. */
   private async isEnrolled(
     courseId: string,
     viewer?: { userId?: string; stellarAddress?: string },
@@ -264,13 +423,43 @@ export class CoursesService {
     const enrollment = await this.prisma.enrollment.findFirst({
       where: {
         courseId,
+        status: { in: [EnrollmentStatus.ACTIVE, EnrollmentStatus.COMPLETED] },
         ...(viewer.userId
-          ? { userId: viewer.userId }
-          : { user: { stellarAddress: viewer.stellarAddress } }),
+          ? { studentId: viewer.userId }
+          : { student: { stellarAddress: viewer.stellarAddress } }),
       },
       select: { id: true },
     });
     return !!enrollment;
+  }
+
+  /**
+   * Issue #335: lesson videos are private assets. Lessons the viewer may play
+   * here get a short-lived signed URL; the rest have their videoUrl removed.
+   */
+  private withLessonMedia<T extends { modules: any[] }>(
+    course: T,
+    canPlay: (lesson: any) => boolean,
+  ): T {
+    return {
+      ...course,
+      modules: course.modules.map((module: any) => ({
+        ...module,
+        lessons: module.lessons.map((lesson: any) => {
+          if (!canPlay(lesson)) {
+            const rest = { ...lesson };
+            delete rest.videoUrl;
+            return rest;
+          }
+          const signed = this.cdn.signLessonMediaUrl(lesson.videoUrl);
+          return {
+            ...lesson,
+            videoUrl: signed?.url ?? null,
+            videoUrlExpiresAt: signed?.expiresAt ?? null,
+          };
+        }),
+      })),
+    };
   }
 
   /**
@@ -293,9 +482,12 @@ export class CoursesService {
             isFree: lesson.isFree,
           };
           if (lesson.isFree) {
+            const signed = this.cdn.signLessonMediaUrl(lesson.videoUrl);
             return {
               ...base,
-              videoUrl: lesson.videoUrl,
+              videoRenditions: lesson.videoRenditions,
+              videoUrl: signed?.url ?? null,
+              videoUrlExpiresAt: signed?.expiresAt ?? null,
               content: lesson.content,
               resourceUrl: lesson.resourceUrl,
             };
@@ -316,13 +508,32 @@ export class CoursesService {
     return categories.map((c) => ({ name: c.category, count: c._count.category }));
   }
 
-  async update(courseId: string, instructorId: string, dto: UpdateCourseDto) {
-    const course = await this.findOne(courseId, { isAdmin: true });
+  async update(courseId: string, user: CourseActor, dto: UpdateCourseDto) {
+    const course = await this.prisma.course.findUnique({
+      where: { id: courseId },
+      include: { instructor: true },
+    });
+    if (!course) throw new NotFoundException(`Course ${courseId} not found`);
+    this.assertCourseOwner(course, user);
     if (course.status === CourseStatus.ARCHIVED) {
       throw new ForbiddenException('Cannot update an archived course');
     }
+    if (course.status === CourseStatus.ACTIVE && Object.keys(dto).length > 0) {
+      throw new ForbiddenException(
+        'ACTIVE courses cannot be updated directly. Content and price changes require an admin-approved revision.',
+      );
+    }
 
     const updated = await this.prisma.course.update({ where: { id: courseId }, data: dto });
+
+    if (dto.price !== undefined) {
+      await this.notifyWishlistersOfPriceDrop(
+        courseId,
+        course.title,
+        Number(course.price),
+        Number(dto.price),
+      );
+    }
 
     // Re-index if the course is active (search index should reflect changes)
     if (updated.status === CourseStatus.ACTIVE) {
@@ -331,23 +542,6 @@ export class CoursesService {
 
     await this.invalidateCourseCaches();
     return updated;
-  }
-
-  private async indexCourseForSearch(courseId: string): Promise<void> {
-    const course = await this.prisma.course.findUnique({
-      where: { id: courseId },
-      include: { instructor: { select: { name: true } } },
-    });
-    if (!course) return;
-    const doc: CourseSearchDocument = {
-      id: course.id,
-      title: course.title,
-      description: course.description,
-      category: course.category,
-      level: course.level,
-      instructorName: course.instructor?.name,
-    };
-    await this.searchService.indexCourse(doc);
   }
 
   async updateStats(courseId: string, delta: { enrollments?: number; revenue?: number }) {
@@ -368,11 +562,102 @@ export class CoursesService {
   // the Meilisearch index and the Redis course-list caches in step with the
   // DB status: only ACTIVE courses are indexed.
 
+  /**
+   * Issue #331 — instructor/admin initiated status change.
+   *
+   * Allowed transitions:
+   *  - ACTIVE → PAUSED             (owner or admin: unpublish / pause)
+   *  - PAUSED → ACTIVE             (admin, or owner of a previously approved course)
+   *  - DRAFT | PENDING | ACTIVE | PAUSED → ARCHIVED   (owner or admin)
+   *  - ARCHIVED → PAUSED           (admin only: restore without relisting)
+   *
+   * ACTIVE courses are (re)indexed for search; every other status is removed
+   * from the search index. Course list caches are always purged. Enrolled
+   * students keep access to PAUSED/ARCHIVED courses via findOne().
+   */
+  async changeStatus(
+    courseId: string,
+    user: CourseActor,
+    status: ManualCourseStatus,
+    reason?: string,
+    ipAddress?: string,
+  ) {
+    const course = await this.prisma.course.findUnique({
+      where: { id: courseId },
+      include: { instructor: true },
+    });
+    if (!course) throw new NotFoundException(`Course ${courseId} not found`);
+    this.assertCourseOwner(course, user);
+
+    const isAdmin = user.role === UserRole.ADMIN;
+    const from = course.status;
+
+    if (from === status) {
+      throw new BadRequestException(`Course is already ${status}`);
+    }
+
+    let allowed = false;
+    switch (status) {
+      case CourseStatus.PAUSED:
+        allowed = from === CourseStatus.ACTIVE || (from === CourseStatus.ARCHIVED && isAdmin);
+        break;
+      case CourseStatus.ACTIVE:
+        allowed = from === CourseStatus.PAUSED && (isAdmin || !!course.approvedAt);
+        break;
+      case CourseStatus.ARCHIVED:
+        allowed = true;
+        break;
+    }
+
+    if (!allowed) {
+      throw new ForbiddenException(`Cannot change course status from ${from} to ${status}`);
+    }
+
+    const updated = await this.prisma.course.update({
+      where: { id: courseId },
+      data: { status },
+    });
+
+    if (status === CourseStatus.ACTIVE) {
+      await this.indexCourseForSearch(courseId);
+    } else {
+      await this.removeCourseFromSearch(courseId);
+    }
+    await this.invalidateCourseCaches();
+
+    if (isAdmin) {
+      await this.prisma.adminAuditLog.create({
+        data: {
+          actorId: user.id,
+          action:
+            status === CourseStatus.ARCHIVED
+              ? AuditAction.COURSE_ARCHIVED
+              : status === CourseStatus.PAUSED
+                ? AuditAction.COURSE_PAUSED
+                : AuditAction.COURSE_APPROVED,
+          targetType: AuditTargetType.COURSE,
+          targetId: courseId,
+          metadata: {
+            courseTitle: course.title,
+            instructorAddress: course.instructorAddress,
+            from,
+            to: status,
+            ...(reason ? { reason } : {}),
+          },
+          ipAddress,
+        },
+      });
+    }
+
+    this.logger.log(`Course ${courseId}: ${from} → ${status} by ${user.id}`);
+    return updated;
+  }
+
   /** Marks a course ACTIVE, indexes it for search and purges list caches. */
   async approveCourse(courseId: string): Promise<boolean> {
     const { count } = await this.prisma.course.updateMany({
       where: { id: courseId },
-      data: { status: CourseStatus.ACTIVE, approvedAt: new Date() },
+      data: { status: CourseStatus.ACTIVE, approvedAt: new Date(), rejectionReason: null, rejectedAt: null },
     });
     if (!count) {
       this.logger.warn(`approveCourse: course ${courseId} not found`);
@@ -500,27 +785,196 @@ export class CoursesService {
    * Guards against self-reference, unknown IDs and cycles so that multiple
    * chains can coexist while the overall graph stays acyclic.
    */
-  async setPrerequisites(courseId: string, dto: SetPrerequisitesDto) {
-    await this.findOne(courseId);
+  async setPrerequisites(courseId: string, user: CourseActor, dto: SetPrerequisitesDto) {
+    const course = await this.prisma.course.findUnique({
+      where: { id: courseId },
+      include: { instructor: true },
+    });
+    if (!course) throw new NotFoundException(`Course ${courseId} not found`);
+    this.assertCourseOwner(course, user);
 
     const uniqueIds = [...new Set(dto.prerequisiteIds)];
     if (uniqueIds.includes(courseId)) {
       throw new ConflictException('A course cannot be its own prerequisite');
     }
-  async setPrerequisites(courseId: string, instructorId: string, dto: SetPrerequisitesDto) {
-    const course = await this.prisma.course.findUnique({ where: { id: courseId } });
-    if (!course) throw new NotFoundException(`Course ${courseId} not found`);
 
-    await this.prisma.coursePrerequisite.deleteMany({ where: { courseId } });
-    if (dto.prerequisiteCourseIds.length > 0) {
-      await this.prisma.coursePrerequisite.createMany({
-        data: dto.prerequisiteCourseIds.map((prerequisiteCourseId) => ({
-          courseId,
-          prerequisiteCourseId,
-        })),
-      });
+    await this.prisma.$transaction(async (tx) => {
+      await tx.coursePrerequisite.deleteMany({ where: { courseId } });
+      if (uniqueIds.length) {
+        await tx.coursePrerequisite.createMany({
+          data: uniqueIds.map((prerequisiteId) => ({ courseId, prerequisiteId })),
+        });
+      }
+    });
+
+    this.logger.log(
+      `Prerequisites for course ${courseId} replaced: [${uniqueIds.join(', ') || 'none'}]`,
+    );
+    return this.getPrerequisites(courseId);
+  }
+
+  async removePrerequisite(courseId: string, user: CourseActor, prerequisiteId: string) {
+    const course = await this.prisma.course.findUnique({
+      where: { id: courseId },
+      include: { instructor: true },
+    });
+    if (!course) throw new NotFoundException(`Course ${courseId} not found`);
+    this.assertCourseOwner(course, user);
+
+    const link = await this.prisma.coursePrerequisite.findUnique({
+      where: {
+        courseId_prerequisiteId: { courseId, prerequisiteId },
+      },
+    });
+    if (!link) {
+      throw new NotFoundException(
+        `Course ${courseId} has no prerequisite ${prerequisiteId}`,
+      );
+    }
+    await this.prisma.coursePrerequisite.delete({ where: { id: link.id } });
+    this.logger.log(`Prerequisite removed: ${prerequisiteId} ↛ ${courseId}`);
+    return { message: 'Prerequisite removed successfully' };
+  }
+
+  /**
+   * Issue #498 — returns paginated list of students enrolled in a course.
+   * Accessible by the course instructor or an ADMIN.
+   * Email/phone are excluded to respect student privacy.
+   */
+  async getStudentRoster(courseId: string, user: CourseActor, page = 1, limit = 20) {
+    const course = await this.prisma.course.findUnique({
+      where: { id: courseId },
+      include: { instructor: true },
+    });
+    if (!course) throw new NotFoundException(`Course ${courseId} not found`);
+    this.assertCourseOwner(course, user);
+
+    const [enrollments, total] = await this.prisma.$transaction([
+      this.prisma.enrollment.findMany({
+        where: { courseId },
+        select: {
+          id: true,
+          enrolledAt: true,
+          progressPercent: true,
+          updatedAt: true,
+          status: true,
+          student: {
+            select: {
+              id: true,
+              name: true,
+              avatarUrl: true,
+            },
+          },
+        },
+        orderBy: { enrolledAt: 'desc' },
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+      this.prisma.enrollment.count({ where: { courseId } }),
+    ]);
+
+    const students = enrollments.map((e) => ({
+      enrollmentId: e.id,
+      studentId: e.student.id,
+      name: e.student.name || 'Anonymous Student',
+      avatarUrl: e.student.avatarUrl,
+      enrolledAt: e.enrolledAt,
+      progress: e.progressPercent,
+      lastActivity: e.updatedAt,
+      status: e.status,
+    }));
+
+    return {
+      data: students,
+      meta: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+      },
+    };
+  }
+
+  /**
+   * Detects a directed cycle in the "course requires prerequisite" graph
+   * using an iterative DFS with coloring. Returns the cycle path or null.
+   */
+  private findCycle(
+    edges: Array<{ courseId: string; prerequisiteId: string }>,
+  ): string[] | null {
+    const adjacency = new Map<string, string[]>();
+    for (const e of edges) {
+      if (!adjacency.has(e.courseId)) adjacency.set(e.courseId, []);
+      adjacency.get(e.courseId)!.push(e.prerequisiteId);
     }
 
-    return this.prisma.coursePrerequisite.findMany({ where: { courseId } });
+    const WHITE = 0;
+    const GRAY = 1;
+    const BLACK = 2;
+    const color = new Map<string, number>();
+
+    for (const start of adjacency.keys()) {
+      if ((color.get(start) ?? WHITE) !== WHITE) continue;
+
+      // stack holds nodes plus their current path index for backtracking
+      const stack: Array<{ node: string; pathIndex: number }> = [{ node: start, pathIndex: 0 }];
+      const path: string[] = [];
+
+      while (stack.length) {
+        const frame = stack[stack.length - 1];
+        const neighbors = adjacency.get(frame.node) ?? [];
+
+        if (frame.pathIndex === 0) {
+          path.push(frame.node);
+          color.set(frame.node, GRAY);
+        }
+
+        let advanced = false;
+        while (frame.pathIndex < neighbors.length) {
+          const next = neighbors[frame.pathIndex];
+          frame.pathIndex += 1;
+          const nextColor = color.get(next) ?? WHITE;
+
+          if (nextColor === GRAY) {
+            const from = path.indexOf(next);
+            return [...path.slice(from), next];
+          }
+          if (nextColor === WHITE) {
+            stack.push({ node: next, pathIndex: 0 });
+            advanced = true;
+            break;
+          }
+        }
+
+        if (!advanced && frame.pathIndex >= neighbors.length) {
+          color.set(frame.node, BLACK);
+          path.pop();
+          stack.pop();
+        }
+      }
+    }
+    return null;
+  }
+
+  // ----------------------------------------------------------
+  // PLATFORM FEE MANAGEMENT (issue #242 — admin-only)
+  // ----------------------------------------------------------
+
+  /**
+   * Admin-only endpoint to set the platform fee for a specific course.
+   * Instructors cannot set this fee; it defaults from config or this method.
+   */
+  async setPlatformFee(courseId: string, feePercent: number): Promise<void> {
+    if (feePercent < 0 || feePercent > 100) {
+      throw new ConflictException('Platform fee must be between 0 and 100');
+    }
+
+    await this.prisma.course.update({
+      where: { id: courseId },
+      data: { platformFeePercent: feePercent },
+    });
+
+    this.logger.log(`Course ${courseId} platform fee updated to ${feePercent}%`);
+    await this.invalidateCourseCaches();
   }
 }

@@ -1,9 +1,11 @@
-import { Body, Controller, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { NotificationType } from '@prisma/client';
 import { NotificationsService } from './notifications.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { QueryNotificationsDto } from './dto/query-notifications.dto';
+import { UpdateNotificationPreferenceDto } from './dto/update-notification-preference.dto';
 
 @ApiTags('notifications')
 @ApiBearerAuth()
@@ -14,13 +16,8 @@ export class NotificationsController {
 
   @Get()
   @ApiOperation({ summary: 'Get notifications for the authenticated user' })
-  findAll(
-    @CurrentUser('id') userId: string,
-    @Query('unreadOnly') unreadOnly?: boolean,
-    @Query('page') page?: number,
-    @Query('limit') limit?: number,
-  ) {
-    return this.notificationsService.findForUser(userId, unreadOnly, page, limit);
+  findAll(@CurrentUser('id') userId: string, @Query() query: QueryNotificationsDto) {
+    return this.notificationsService.findForUser(userId, query.unreadOnly, query.page, query.limit);
   }
 
   @Get('unread-count')
@@ -30,7 +27,11 @@ export class NotificationsController {
   }
 
   @Get('unread/count')
-  @ApiOperation({ summary: 'Get unread notification count for the authenticated user (alias)' })
+  @ApiOperation({
+    summary: 'Get unread notification count for the authenticated user (deprecated alias)',
+    description: 'Use GET /notifications/unread-count instead. This alias will be removed in the next release.',
+    deprecated: true,
+  })
   getUnreadCountAlias(@CurrentUser('id') userId: string) {
     return this.notificationsService.getUnreadCount(userId);
   }
@@ -57,6 +58,15 @@ export class NotificationsController {
     return this.notificationsService.registerDeviceToken(userId, token, platform);
   }
 
+  @Delete('devices/:token')
+  @ApiOperation({
+    summary: 'Stop push notifications to one of the current user’s devices',
+    description: 'Safe to repeat. removed is false when the token is not registered to the caller.',
+  })
+  unregisterDeviceToken(@CurrentUser('id') userId: string, @Param('token') token: string) {
+    return this.notificationsService.unregisterDeviceToken(userId, token);
+  }
+
   @Get('preferences')
   @ApiOperation({ summary: 'Get the current notification channel preferences' })
   getPreferences(@CurrentUser('id') userId: string) {
@@ -68,7 +78,7 @@ export class NotificationsController {
   updatePreference(
     @CurrentUser('id') userId: string,
     @Param('type') type: NotificationType,
-    @Body() preferences: { email?: boolean; push?: boolean; inApp?: boolean },
+    @Body() preferences: UpdateNotificationPreferenceDto,
   ) {
     return this.notificationsService.updatePreference(userId, type, preferences);
   }

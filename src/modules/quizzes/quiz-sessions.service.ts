@@ -4,12 +4,14 @@ import {
   BadRequestException,
   ForbiddenException,
   Logger,
+  Optional,
 } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { QuizSessionStatus } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { QuizAttemptsService, QuizAttemptResult } from './quiz-attempts.service';
-import { StartQuizSessionDto, SubmitSessionAnswersDto } from './dto/quiz-sessions.dto';
+import { SubmitSessionAnswersDto } from './dto/quiz-sessions.dto';
+import { CronMonitorService } from '../cron-monitor/cron-monitor.service';
 
 export { QuizSessionStatus };
 
@@ -46,6 +48,7 @@ export class QuizSessionsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly quizAttemptsService: QuizAttemptsService,
+    @Optional() private readonly cronMonitor?: CronMonitorService,
   ) {}
 
   /**
@@ -55,15 +58,9 @@ export class QuizSessionsService {
   async startSession(
     lessonId: string,
     userId: string,
-    dto: StartQuizSessionDto,
   ): Promise<QuizSessionStatusResponse> {
-    const lesson = await this.prisma.lesson.findUnique({
-      where: { id: lessonId },
-    });
-
-    if (!lesson) {
-      throw new NotFoundException('Lesson not found');
-    }
+    // Issue #238 — same enrollment / attempt-limit / cooldown gate as direct attempts.
+    await this.quizAttemptsService.assertCanAttempt(lessonId, userId);
 
     const questionCount = await this.prisma.quizQuestion.count({
       where: { lessonId },
@@ -73,7 +70,15 @@ export class QuizSessionsService {
       throw new BadRequestException('This lesson has no quiz questions in the bank');
     }
 
-    const durationMinutes = dto?.durationMinutes ?? 15;
+    const lesson = await this.prisma.lesson.findUnique({
+      where: { id: lessonId },
+      select: { quizDurationMinutes: true },
+    });
+    if (!lesson) {
+      throw new NotFoundException(`Lesson ${lessonId} not found`);
+    }
+
+    const durationMinutes = lesson.quizDurationMinutes ?? 15;
     const durationSeconds = durationMinutes * 60;
     const startTime = new Date();
     const expiresAt = new Date(startTime.getTime() + durationSeconds * 1000);
@@ -127,10 +132,7 @@ export class QuizSessionsService {
 
     const result = await this.quizAttemptsService.submitQuizAttempt(
       current.lessonId,
-      {
-        answers: dto.answers,
-        passThreshold: dto.passThreshold,
-      },
+      { answers: dto.answers },
       userId,
     );
 
@@ -150,28 +152,37 @@ export class QuizSessionsService {
   /**
    * Auto-submits a quiz session on timeout.
    */
-  async autoSubmitSession(
+  private async autoSubmitSession(
     sessionId: string,
     userId: string,
-    dto?: SubmitSessionAnswersDto,
   ): Promise<QuizSessionStatusResponse> {
     const session = await this.loadOwnedSession(sessionId, userId);
 
-    if (session.status === QuizSessionStatus.COMPLETED) {
+    if (
+      session.status !== QuizSessionStatus.IN_PROGRESS ||
+      new Date() < session.expiresAt
+    ) {
       return this.buildStatusResponse(session);
     }
 
-    const answers = dto?.answers ?? [];
-    const passThreshold = dto?.passThreshold ?? 70;
-
-    const result = await this.quizAttemptsService.submitQuizAttempt(
-      session.lessonId,
-      {
-        answers,
-        passThreshold,
-      },
-      userId,
-    );
+    let result: QuizAttemptResult;
+    try {
+      result = await this.quizAttemptsService.submitQuizAttempt(
+        session.lessonId,
+        { answers: [] },
+        userId,
+      );
+    } catch (error) {
+      // Access revoked or attempt limit hit since the session started:
+      // close the session without grading so the sweep doesn't retry forever.
+      if (!(error instanceof ForbiddenException)) throw error;
+      const closed = (await this.prisma.quizSession.update({
+        where: { id: sessionId },
+        data: { status: QuizSessionStatus.EXPIRED, autoSubmitted: true },
+      })) as unknown as QuizSessionRow;
+      this.logger.warn(`Session ${sessionId} expired without grading: ${error.message}`);
+      return this.buildStatusResponse(closed);
+    }
 
     const updated = (await this.prisma.quizSession.update({
       where: { id: sessionId },
@@ -194,21 +205,28 @@ export class QuizSessionsService {
    */
   @Cron(CronExpression.EVERY_MINUTE)
   async handleAutoSubmitOnTimeout(): Promise<void> {
-    const expired = (await this.prisma.quizSession.findMany({
-      where: {
-        status: QuizSessionStatus.IN_PROGRESS,
-        expiresAt: { lte: new Date() },
-      },
-      take: 100,
-    })) as unknown as QuizSessionRow[];
+    const doSubmit = async () => {
+      const expired = (await this.prisma.quizSession.findMany({
+        where: {
+          status: QuizSessionStatus.IN_PROGRESS,
+          expiresAt: { lte: new Date() },
+        },
+        take: 100,
+      })) as unknown as QuizSessionRow[];
 
-    for (const session of expired) {
-      try {
-        await this.autoSubmitSession(session.id, session.userId);
-      } catch (error) {
-        this.logger.error(`Failed to auto-submit expired session ${session.id}`, error as Error);
+      for (const session of expired) {
+        try {
+          await this.autoSubmitSession(session.id, session.userId);
+        } catch (error) {
+          this.logger.error(`Failed to auto-submit expired session ${session.id}`, error as Error);
+        }
       }
+    };
+
+    if (this.cronMonitor) {
+      return this.cronMonitor.run('quiz-auto-submit', doSubmit);
     }
+    return doSubmit();
   }
 
   private async loadOwnedSession(

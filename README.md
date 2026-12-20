@@ -87,7 +87,11 @@ The backend is the content and user management layer of Hamplard. It handles eve
 
 ## API Endpoints
 
-All endpoints prefixed with `/api/v1`. Protected routes require `Authorization: Bearer <JWT>`.
+All endpoints are prefixed with `API_PREFIX` (default `/api/v1`). Protected routes require `Authorization: Bearer <JWT>`.
+
+Rate-limit middleware builds auth and health paths from `API_PREFIX`, so a custom prefix still applies the tighter auth budget and health-check exemption.
+
+`TRUST_PROXY` configures Express `trust proxy` used for `req.ip`. Leave it unset (false) unless the API sits behind a known reverse proxy; `true` is not applied because it would trust client-supplied `X-Forwarded-For` values. Use hop count `1` (or an explicit proxy IP/CIDR) behind a single load balancer. See `.env.example`.
 
 ### Auth
 | Method | Path | Description |
@@ -243,6 +247,630 @@ Admin approves                 → POST /courses/:id/approve → ACTIVE
 Students can now enroll        → enroll() via Freighter
 ```
 
+const request = require("supertest");
+const app = require("../../app");
+
+jest.mock("../../services/assetHolders", () => ({
+  getAssetHolders: jest.fn(),
+}));
+
+jest.mock("../../services/dexPrice", () => ({
+  getCurrentPriceXLM: jest.fn(),
+}));
+
+const {
+  getAssetHolders,
+} = require("../../services/assetHolders");
+
+const {
+  getCurrentPriceXLM,
+} = require("../../services/dexPrice");
+
+describe("GET /asset/:code/:issuer/market-cap", () => {
+  const code = "TEST";
+  const issuer = "GISSUER123";
+
+  const url = () => `/asset/${code}/${issuer}/market-cap`;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  describe("circulating supply", () => {
+    test("excludes the issuer's 10% holding", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "10.0000000" },
+        { account: "GHOLDER1", balance: "40.0000000" },
+        { account: "GHOLDER2", balance: "50.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(2);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.circulatingSupply).toBe("90.0000000");
+    });
+
+    test("returns zero when only the issuer holds the asset", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "1000.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(3);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.circulatingSupply).toBe("0.0000000");
+      expect(response.body.marketCapXLM).toBe(0);
+    });
+
+    test("returns zero when the holder list is empty", async () => {
+      getAssetHolders.mockResolvedValue([]);
+      getCurrentPriceXLM.mockResolvedValue(1);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.circulatingSupply).toBe("0.0000000");
+    });
+
+    test("does not subtract an issuer balance when it is absent", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: "GHOLDER1", balance: "25.0000000" },
+        { account: "GHOLDER2", balance: "75.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(1);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.circulatingSupply).toBe("100.0000000");
+    });
+
+    test("does not include the issuer in circulating supply", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "500.0000000" },
+        { account: "GHOLDER1", balance: "200.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(0.1);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.circulatingSupply).toBe("200.0000000");
+    });
+  });
+
+  describe("market capitalization", () => {
+    test("computes market cap as circulating supply times price", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "100.0000000" },
+        { account: "GHOLDER1", balance: "600.0000000" },
+        { account: "GHOLDER2", balance: "300.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(0.5);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.circulatingSupply).toBe("900.0000000");
+      expect(response.body.currentPriceXLM).toBe(0.5);
+      expect(response.body.marketCapXLM).toBe(450);
+    });
+
+    test("returns zero market cap for zero circulating supply", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "100.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(10);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.marketCapXLM).toBe(0);
+    });
+
+    test("returns null market cap when price is unavailable", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "10.0000000" },
+        { account: "GHOLDER1", balance: "90.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(null);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.currentPriceXLM).toBeNull();
+      expect(response.body.marketCapXLM).toBeNull();
+      expect(response.body.circulatingSupply).toBe("90.0000000");
+    });
+
+    test("supports a zero market price", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "10.0000000" },
+        { account: "GHOLDER1", balance: "90.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(0);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.currentPriceXLM).toBe(0);
+      expect(response.body.marketCapXLM).toBe(0);
+    });
+
+    test("preserves a positive circulating supply at a small price", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "1.0000000" },
+        { account: "GHOLDER1", balance: "999.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(0.000001);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.circulatingSupply).toBe("999.0000000");
+      expect(response.body.currentPriceXLM).toBe(0.000001);
+      expect(response.body.marketCapXLM).toBeCloseTo(0.000999);
+    });
+  });
+
+  describe("mock verification", () => {
+    test("requests holder data for the requested asset", async () => {
+      getAssetHolders.mockResolvedValue([]);
+      getCurrentPriceXLM.mockResolvedValue(null);
+
+      await request(app).get(url());
+
+      expect(getAssetHolders).toHaveBeenCalledWith(code, issuer);
+    });
+
+    test("requests DEX price data for the requested asset", async () => {
+      getAssetHolders.mockResolvedValue([]);
+      getCurrentPriceXLM.mockResolvedValue(null);
+
+      await request(app).get(url());
+
+      expect(getCurrentPriceXLM).toHaveBeenCalledWith(code, issuer);
+    });
+
+    test("queries both data sources once", async () => {
+      getAssetHolders.mockResolvedValue([]);
+      getCurrentPriceXLM.mockResolvedValue(null);
+
+      await request(app).get(url());
+
+      expect(getAssetHolders).toHaveBeenCalledTimes(1);
+      expect(getCurrentPriceXLM).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
+const request = require("supertest");
+const app = require("../../app");
+
+jest.mock("../../services/assetHolders", () => ({
+  getAssetHolders: jest.fn(),
+}));
+
+jest.mock("../../services/dexPrice", () => ({
+  getCurrentPriceXLM: jest.fn(),
+}));
+
+const {
+  getAssetHolders,
+} = require("../../services/assetHolders");
+
+const {
+  getCurrentPriceXLM,
+} = require("../../services/dexPrice");
+
+describe("GET /asset/:code/:issuer/market-cap", () => {
+  const code = "TEST";
+  const issuer = "GISSUER123";
+
+  const url = () => `/asset/${code}/${issuer}/market-cap`;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  describe("circulating supply", () => {
+    test("excludes the issuer's 10% holding", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "10.0000000" },
+        { account: "GHOLDER1", balance: "40.0000000" },
+        { account: "GHOLDER2", balance: "50.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(2);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.circulatingSupply).toBe("90.0000000");
+    });
+
+    test("returns zero when only the issuer holds the asset", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "1000.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(3);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.circulatingSupply).toBe("0.0000000");
+      expect(response.body.marketCapXLM).toBe(0);
+    });
+
+    test("returns zero when the holder list is empty", async () => {
+      getAssetHolders.mockResolvedValue([]);
+      getCurrentPriceXLM.mockResolvedValue(1);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.circulatingSupply).toBe("0.0000000");
+    });
+
+    test("does not subtract an issuer balance when it is absent", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: "GHOLDER1", balance: "25.0000000" },
+        { account: "GHOLDER2", balance: "75.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(1);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.circulatingSupply).toBe("100.0000000");
+    });
+
+    test("does not include the issuer in circulating supply", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "500.0000000" },
+        { account: "GHOLDER1", balance: "200.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(0.1);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.circulatingSupply).toBe("200.0000000");
+    });
+  });
+
+  describe("market capitalization", () => {
+    test("computes market cap as circulating supply times price", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "100.0000000" },
+        { account: "GHOLDER1", balance: "600.0000000" },
+        { account: "GHOLDER2", balance: "300.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(0.5);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.circulatingSupply).toBe("900.0000000");
+      expect(response.body.currentPriceXLM).toBe(0.5);
+      expect(response.body.marketCapXLM).toBe(450);
+    });
+
+    test("returns zero market cap for zero circulating supply", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "100.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(10);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.marketCapXLM).toBe(0);
+    });
+
+    test("returns null market cap when price is unavailable", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "10.0000000" },
+        { account: "GHOLDER1", balance: "90.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(null);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.currentPriceXLM).toBeNull();
+      expect(response.body.marketCapXLM).toBeNull();
+      expect(response.body.circulatingSupply).toBe("90.0000000");
+    });
+
+    test("supports a zero market price", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "10.0000000" },
+        { account: "GHOLDER1", balance: "90.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(0);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.currentPriceXLM).toBe(0);
+      expect(response.body.marketCapXLM).toBe(0);
+    });
+
+    test("preserves a positive circulating supply at a small price", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "1.0000000" },
+        { account: "GHOLDER1", balance: "999.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(0.000001);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.circulatingSupply).toBe("999.0000000");
+      expect(response.body.currentPriceXLM).toBe(0.000001);
+      expect(response.body.marketCapXLM).toBeCloseTo(0.000999);
+    });
+  });
+
+  describe("mock verification", () => {
+    test("requests holder data for the requested asset", async () => {
+      getAssetHolders.mockResolvedValue([]);
+      getCurrentPriceXLM.mockResolvedValue(null);
+
+      await request(app).get(url());
+
+      expect(getAssetHolders).toHaveBeenCalledWith(code, issuer);
+    });
+
+    test("requests DEX price data for the requested asset", async () => {
+      getAssetHolders.mockResolvedValue([]);
+      getCurrentPriceXLM.mockResolvedValue(null);
+
+      await request(app).get(url());
+
+      expect(getCurrentPriceXLM).toHaveBeenCalledWith(code, issuer);
+    });
+
+    test("queries both data sources once", async () => {
+      getAssetHolders.mockResolvedValue([]);
+      getCurrentPriceXLM.mockResolvedValue(null);
+
+      await request(app).get(url());
+
+      expect(getAssetHolders).toHaveBeenCalledTimes(1);
+      expect(getCurrentPriceXLM).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
+const request = require("supertest");
+const app = require("../../app");
+
+jest.mock("../../services/assetHolders", () => ({
+  getAssetHolders: jest.fn(),
+}));
+
+jest.mock("../../services/dexPrice", () => ({
+  getCurrentPriceXLM: jest.fn(),
+}));
+
+const {
+  getAssetHolders,
+} = require("../../services/assetHolders");
+
+const {
+  getCurrentPriceXLM,
+} = require("../../services/dexPrice");
+
+describe("GET /asset/:code/:issuer/market-cap", () => {
+  const code = "TEST";
+  const issuer = "GISSUER123";
+
+  const url = () => `/asset/${code}/${issuer}/market-cap`;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  describe("circulating supply", () => {
+    test("excludes the issuer's 10% holding", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "10.0000000" },
+        { account: "GHOLDER1", balance: "40.0000000" },
+        { account: "GHOLDER2", balance: "50.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(2);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.circulatingSupply).toBe("90.0000000");
+    });
+
+    test("returns zero when only the issuer holds the asset", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "1000.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(3);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.circulatingSupply).toBe("0.0000000");
+      expect(response.body.marketCapXLM).toBe(0);
+    });
+
+    test("returns zero when the holder list is empty", async () => {
+      getAssetHolders.mockResolvedValue([]);
+      getCurrentPriceXLM.mockResolvedValue(1);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.circulatingSupply).toBe("0.0000000");
+    });
+
+    test("does not subtract an issuer balance when it is absent", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: "GHOLDER1", balance: "25.0000000" },
+        { account: "GHOLDER2", balance: "75.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(1);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.circulatingSupply).toBe("100.0000000");
+    });
+
+    test("does not include the issuer in circulating supply", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "500.0000000" },
+        { account: "GHOLDER1", balance: "200.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(0.1);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.circulatingSupply).toBe("200.0000000");
+    });
+  });
+
+  describe("market capitalization", () => {
+    test("computes market cap as circulating supply times price", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "100.0000000" },
+        { account: "GHOLDER1", balance: "600.0000000" },
+        { account: "GHOLDER2", balance: "300.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(0.5);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.circulatingSupply).toBe("900.0000000");
+      expect(response.body.currentPriceXLM).toBe(0.5);
+      expect(response.body.marketCapXLM).toBe(450);
+    });
+
+    test("returns zero market cap for zero circulating supply", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "100.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(10);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.marketCapXLM).toBe(0);
+    });
+
+    test("returns null market cap when price is unavailable", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "10.0000000" },
+        { account: "GHOLDER1", balance: "90.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(null);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.currentPriceXLM).toBeNull();
+      expect(response.body.marketCapXLM).toBeNull();
+      expect(response.body.circulatingSupply).toBe("90.0000000");
+    });
+
+    test("supports a zero market price", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "10.0000000" },
+        { account: "GHOLDER1", balance: "90.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(0);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.currentPriceXLM).toBe(0);
+      expect(response.body.marketCapXLM).toBe(0);
+    });
+
+    test("preserves a positive circulating supply at a small price", async () => {
+      getAssetHolders.mockResolvedValue([
+        { account: issuer, balance: "1.0000000" },
+        { account: "GHOLDER1", balance: "999.0000000" },
+      ]);
+
+      getCurrentPriceXLM.mockResolvedValue(0.000001);
+
+      const response = await request(app).get(url());
+
+      expect(response.status).toBe(200);
+      expect(response.body.circulatingSupply).toBe("999.0000000");
+      expect(response.body.currentPriceXLM).toBe(0.000001);
+      expect(response.body.marketCapXLM).toBeCloseTo(0.000999);
+    });
+  });
+
+  describe("mock verification", () => {
+    test("requests holder data for the requested asset", async () => {
+      getAssetHolders.mockResolvedValue([]);
+      getCurrentPriceXLM.mockResolvedValue(null);
+
+      await request(app).get(url());
+
+      expect(getAssetHolders).toHaveBeenCalledWith(code, issuer);
+    });
+
+    test("requests DEX price data for the requested asset", async () => {
+      getAssetHolders.mockResolvedValue([]);
+      getCurrentPriceXLM.mockResolvedValue(null);
+
+      await request(app).get(url());
+
+      expect(getCurrentPriceXLM).toHaveBeenCalledWith(code, issuer);
+    });
+
+    test("queries both data sources once", async () => {
+      getAssetHolders.mockResolvedValue([]);
+      getCurrentPriceXLM.mockResolvedValue(null);
+
+      await request(app).get(url());
+
+      expect(getAssetHolders).toHaveBeenCalledTimes(1);
+      expect(getCurrentPriceXLM).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
 ## Certificate Lifecycle
 
 ```
@@ -258,11 +886,46 @@ Student can share /certificates/verify/:id → public verification
 
 ## Setup
 
+### Option 1: Docker Compose (Recommended for Local Development)
+
+Run all services (PostgreSQL, Redis, Meilisearch, ClamAV, and the NestJS API) with a single command:
+
+```bash
+# 1. Copy environment template
+cp .env.example .env
+
+# 2. Build and start all containers
+docker compose up --build
+
+# Or run in detached mode:
+docker compose up -d
+```
+
+> **Environment file loading order:** `ConfigModule` loads `['.env.local', '.env']` — values in `.env.local` override `.env` for local development. Both `.env` and `.env*.local` are gitignored and must never be committed.
+
+`docker compose up` automatically runs database migrations on startup. To populate demo seed data, run:
+
+```bash
+docker compose exec api npx prisma db seed
+```
+
+- API: `http://localhost:3000/api/v1`
+- Swagger Docs: `http://localhost:3000/docs`
+- Meilisearch: `http://localhost:7700`
+
+To stop the containers:
+```bash
+docker compose down
+```
+
+### Option 2: Manual Local Setup
+
 ```bash
 cp .env.example .env   # fill in your values
 npm install
 npx prisma migrate dev --name init
 npx prisma generate
+npx prisma db seed     # populate demo data
 npm run start:dev
 ```
 

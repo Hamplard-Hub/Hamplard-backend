@@ -1,10 +1,15 @@
 import {
-  Controller, Get, Post, Body, Param, UseGuards, HttpCode, HttpStatus, Query,
+  Controller, Delete, Get, Post, Body, Param, UseGuards, HttpCode, HttpStatus, Query,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
+import { UserRole } from '@prisma/client';
 import { EnrollmentsService } from './enrollments.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { RolesGuard, Roles } from '../../common/guards/roles.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { PaginationQueryDto } from '../../common/dto/pagination.dto';
+import { AdminSearchEnrollmentsDto } from './dto/admin-search-enrollments.dto';
+import { CreateEnrollmentDto } from './dto/create-enrollment.dto';
 
 @ApiTags('enrollments')
 @ApiBearerAuth()
@@ -16,16 +21,22 @@ export class EnrollmentsController {
   /**
    * POST /api/v1/enrollments
    * Called by the frontend after the student's enroll() tx is confirmed on-chain.
+   *
+   * Issue #403: amountPaid is no longer accepted from the request body.
+   * It is verified from the on-chain transaction instead.
+   *
+   * Issue #333: quoteId (from POST /checkout/quote) is required; the on-chain
+   * amount must match the quote total.
    */
   @Post()
   @HttpCode(HttpStatus.CREATED)
-  @ApiOperation({ summary: 'Register on-chain enrollment in the DB' })
+  @ApiOperation({ summary: 'Register on-chain enrollment in the DB (requires a checkout quote)' })
   create(
     @CurrentUser('id') studentId: string,
-    @Body() body: { courseId: string; txHash: string; amountPaid: number },
+    @Body() body: CreateEnrollmentDto,
   ) {
     return this.enrollmentsService.create(
-      studentId, body.courseId, body.txHash, body.amountPaid,
+      studentId, body.courseId, body.txHash, body.quoteId,
     );
   }
 
@@ -33,10 +44,17 @@ export class EnrollmentsController {
   @ApiOperation({ summary: 'Get all courses the authenticated student is enrolled in' })
   findMy(
     @CurrentUser('id') studentId: string,
-    @Query('page') page?: number,
-    @Query('limit') limit?: number,
+    @Query() pagination: PaginationQueryDto,
   ) {
-    return this.enrollmentsService.findByStudent(studentId, page, limit);
+    return this.enrollmentsService.findByStudent(studentId, pagination.page, pagination.limit);
+  }
+
+  @Get('admin')
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.ADMIN)
+  @ApiOperation({ summary: 'Search enrollments by student, course, txHash, or status (Admin only)' })
+  searchAdmin(@Query() query: AdminSearchEnrollmentsDto) {
+    return this.enrollmentsService.searchAdmin(query);
   }
 
   @Get(':courseId')
@@ -46,6 +64,20 @@ export class EnrollmentsController {
     @Param('courseId') courseId: string,
   ) {
     return this.enrollmentsService.findOne(studentId, courseId);
+  }
+
+  @Delete(':courseId')
+  @ApiOperation({
+    summary: 'Leave a free course',
+    description:
+      'Deletes the enrollment and its lesson progress. Returns 409 for a paid enrollment ' +
+      '(request a refund with POST /refunds) and for a completed course.',
+  })
+  unenroll(
+    @CurrentUser('id') studentId: string,
+    @Param('courseId') courseId: string,
+  ) {
+    return this.enrollmentsService.unenroll(studentId, courseId);
   }
 
   @Get(':courseId/check')

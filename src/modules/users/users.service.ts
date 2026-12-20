@@ -5,10 +5,14 @@ import { AuditAction, AuditTargetType } from '@prisma/client';
 import { UpdateProfileDto } from './dto/update-profile.dto';
 import { PUBLIC_USER_SELECT, PublicUserDto } from './dto/public-user.dto';
 import { SafeUser, toSafeUser } from './user-serializer';
+import { CacheService } from '../../common/cache/cache.service';
 
 @Injectable()
 export class UsersService {
-  constructor(private readonly prisma: PrismaService) { }
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cache: CacheService,
+  ) { }
 
   /** Issue #234 — strips the TOTP secret and recovery-code hashes from a user record. */
   toSafeUser<T extends Parameters<typeof toSafeUser>[0]>(user: T): SafeUser<T> {
@@ -55,9 +59,18 @@ export class UsersService {
     }
   }
 
-  async getInstructorStats(instructorAddress: string) {
+  /**
+   * Issue #434 — scope stats by the instructor relation (user id), not by the
+   * optional Stellar address. A missing identifier is rejected rather than
+   * silently becoming an unfiltered platform-wide query.
+   */
+  async getInstructorStats(instructorId: string) {
+    if (!instructorId) {
+      throw new BadRequestException('Instructor identifier is required');
+    }
+
     const courses = await this.prisma.course.findMany({
-      where: { instructorAddress },
+      where: { instructor: { id: instructorId } },
       include: { _count: { select: { enrollments: true } } },
     });
 
@@ -73,9 +86,16 @@ export class UsersService {
    * @param adminId - Admin performing the ban
    * @param reason - Reason for the ban
    * @param ipAddress - IP address of the admin (for audit log)
+   * @param notes - Optional internal notes about the ban (persisted on the user record)
    * @returns Updated user
    */
-  async banUser(userId: string, adminId: string, reason: string, ipAddress?: string) {
+  async banUser(
+    userId: string,
+    adminId: string,
+    reason: string,
+    ipAddress?: string,
+    notes?: string,
+  ) {
     // Verify user exists and is not already banned
     const user = await this.prisma.user.findUnique({ where: { id: userId } });
     if (!user) {
@@ -98,6 +118,7 @@ export class UsersService {
         isBanned: true,
         bannedAt: new Date(),
         banReason: reason,
+        banNotes: notes ?? null,
         // Also clear suspension if any
         isSuspended: false,
         suspendedAt: null,
@@ -105,6 +126,8 @@ export class UsersService {
         suspensionReason: null,
       },
     });
+
+    await this.invalidateAuthState(userId, true);
 
     // Create audit log
     await this.prisma.adminAuditLog.create({
@@ -115,6 +138,7 @@ export class UsersService {
         targetId: userId,
         metadata: {
           reason,
+          notes: notes ?? null,
           userEmail: user.email,
           userName: user.name,
           stellarAddress: user.stellarAddress,
@@ -152,8 +176,11 @@ export class UsersService {
         isBanned: false,
         bannedAt: null,
         banReason: null,
+        banNotes: null,
       },
     });
+
+    await this.invalidateAuthState(userId);
 
     // Create audit log
     await this.prisma.adminAuditLog.create({
@@ -168,6 +195,7 @@ export class UsersService {
           userName: user.name,
           stellarAddress: user.stellarAddress,
           previousBanReason: user.banReason,
+          previousBanNotes: user.banNotes,
           bannedAt: user.bannedAt,
         },
         ipAddress,
@@ -228,6 +256,8 @@ export class UsersService {
       },
     });
 
+    await this.invalidateAuthState(userId, true);
+
     // Create audit log
     await this.prisma.adminAuditLog.create({
       data: {
@@ -279,6 +309,8 @@ export class UsersService {
       },
     });
 
+    await this.invalidateAuthState(userId);
+
     // Create audit log
     await this.prisma.adminAuditLog.create({
       data: {
@@ -315,6 +347,7 @@ export class UsersService {
         isBanned: true,
         bannedAt: true,
         banReason: true,
+        banNotes: true,
         isSuspended: true,
         suspendedAt: true,
         suspendedUntil: true,
@@ -350,11 +383,28 @@ export class UsersService {
       isActive: !user.isBanned && !user.isSuspended,
       isBanned: user.isBanned,
       banReason: user.banReason,
+      banNotes: user.banNotes,
       bannedAt: user.bannedAt,
       isSuspended: user.isSuspended,
       suspensionReason: user.suspensionReason,
       suspendedAt: user.suspendedAt,
       suspendedUntil: user.suspendedUntil,
     };
+  }
+
+  private async invalidateAuthState(userId: string, revokeCredentials = false) {
+    if (revokeCredentials) {
+      const revokedAt = new Date();
+      await this.prisma.session.updateMany({
+        where: { userId, revokedAt: null },
+        data: { revokedAt },
+      });
+      await this.prisma.refreshToken.updateMany({
+        where: { userId, revokedAt: null },
+        data: { revokedAt },
+      });
+    }
+
+    await this.cache.del(`jwt:user:${userId}`);
   }
 }
