@@ -147,7 +147,7 @@ export class SmsService {
         },
       });
     } catch (error) {
-      this.logger.error(`SMS send failed to ${normalizedPhone}`, error.message);
+      this.logger.error(`SMS send failed for message ${smsMessage.id}`);
       return this.prisma.smsMessage.update({
         where: { id: smsMessage.id },
         data: { status: SmsStatus.FAILED, failureReason: error.message },
