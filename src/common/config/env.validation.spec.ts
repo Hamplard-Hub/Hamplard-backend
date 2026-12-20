@@ -62,7 +62,7 @@ describe('Environment Validation', () => {
     expect(() => validate(raw)).toThrow(/JWT_SECRET: must be set to a secure, non-default value in production/);
   });
 
-  it('passes in production when all production requirements are satisfied', () => {
+  it('requires a dedicated checkout quote secret in production', () => {
     const raw = {
       NODE_ENV: 'production',
       JWT_SECRET: 'super-secure-production-secret-1234567890',
@@ -72,8 +72,27 @@ describe('Environment Validation', () => {
       HAMPLARD_CONTRACT_ID: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
     };
 
+    expect(() => validate(raw)).toThrow(/CHECKOUT_QUOTE_SECRET: must be set to a secure, non-default value in production/);
+    expect(() => validate({
+      ...raw,
+      CHECKOUT_QUOTE_SECRET: raw.JWT_SECRET,
+    })).toThrow(/CHECKOUT_QUOTE_SECRET: must be different from JWT_SECRET in production/);
+  });
+
+  it('passes in production when all production requirements are satisfied', () => {
+    const raw = {
+      NODE_ENV: 'production',
+      JWT_SECRET: 'super-secure-production-secret-1234567890',
+      JWT_REFRESH_SECRET: 'super-secure-production-refresh-secret-1234567890',
+      CHECKOUT_QUOTE_SECRET: 'dedicated-checkout-quote-secret-1234567890',
+      DATABASE_URL: 'postgresql://prod_user:prod_pass@db.hamplard.com:5432/hamplard_prod',
+      STELLAR_RPC_URL: 'https://soroban-rpc.mainnet.stellar.org',
+      HAMPLARD_CONTRACT_ID: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    };
+
     const validated = validate(raw);
     expect(validated.NODE_ENV).toBe(Environment.Production);
     expect(validated.JWT_SECRET).toBe('super-secure-production-secret-1234567890');
+    expect(validated.CHECKOUT_QUOTE_SECRET).toBe('dedicated-checkout-quote-secret-1234567890');
   });
 });

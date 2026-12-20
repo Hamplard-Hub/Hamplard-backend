@@ -950,6 +950,7 @@ npm run test:cov
 - [ ] Swap local file upload (UploadsModule) for AWS S3 or Cloudinary
 - [ ] Persist `lastProcessedLedger` in DB for crash recovery
 - [ ] Set strong `JWT_SECRET`
+- [ ] Set a separate `CHECKOUT_QUOTE_SECRET`; see [checkout quote key rotation](./docs/CHECKOUT_QUOTE_SECRET_ROTATION.md)
 - [ ] Set `CORS_ORIGIN` to frontend production URL
 - [ ] Use HTTPS behind nginx or Caddy
 
