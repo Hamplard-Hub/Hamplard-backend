@@ -230,9 +230,9 @@ export class CouponsService {
       code: coupon.code,
       discountType: coupon.discountType,
       discountValue: Number(coupon.discountValue),
-      discountAmount: Number(discountAmount.toFixed(2)),
+      discountAmount: discountAmount,
       originalPrice: dto.originalPrice,
-      finalPrice: Number(finalPrice.toFixed(2)),
+      finalPrice: finalPrice,
       expiresAt: coupon.expiresAt,
       remainingRedemptions:
         coupon.maxRedemptions !== null ? coupon.maxRedemptions - coupon.redeemedCount : null,

@@ -1,4 +1,17 @@
-// fee-calculator.service.ts
+/**
+ * FeeCalculatorService handles all billing calculations for course checkout.
+ *
+ * ROUNDING RULE (Issue #3):
+ * All monetary amounts are rounded to 2 decimal places (USDC cents) using:
+ *   Math.round((value + Number.EPSILON) * 100) / 100
+ *
+ * This ensures:
+ * - Consistent rounding across quote, payment, and invoice
+ * - No floating-point arithmetic errors accumulating through billing pipeline
+ * - All amounts match between checkout quote and final invoice
+ *
+ * Future: Migrate to Prisma.Decimal for end-to-end precision before database store.
+ */
 import { Injectable, BadRequestException, NotFoundException, Logger } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 
