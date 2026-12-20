@@ -1,6 +1,9 @@
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Test, TestingModule } from '@nestjs/testing';
+import { NotificationType } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { SessionsService } from './sessions.service';
 
 describe('SessionsService', () => {
@@ -9,6 +12,7 @@ describe('SessionsService', () => {
   const mockPrisma = {
     session: {
       create: jest.fn(),
+      findFirst: jest.fn(),
       findUnique: jest.fn(),
       findMany: jest.fn(),
       update: jest.fn(),
@@ -19,6 +23,16 @@ describe('SessionsService', () => {
     },
   };
 
+  const mockNotifications = {
+    notifyUser: jest.fn(),
+  };
+
+  const mockConfig = {
+    get: jest.fn((key: string, fallback?: unknown) =>
+      key === 'FRONTEND_URL' ? 'https://app.hamplard.test/' : fallback,
+    ),
+  };
+
   beforeEach(async () => {
     jest.clearAllMocks();
 
@@ -26,6 +40,8 @@ describe('SessionsService', () => {
       providers: [
         SessionsService,
         { provide: PrismaService, useValue: mockPrisma },
+        { provide: NotificationsService, useValue: mockNotifications },
+        { provide: ConfigService, useValue: mockConfig },
       ],
     }).compile();
 
@@ -61,6 +77,145 @@ describe('SessionsService', () => {
         }),
       });
       expect(result.id).toBe('session-1');
+    });
+
+    it('sends a NEW_DEVICE_LOGIN notification with sessions link for an unseen device/IP combination', async () => {
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+      const createdAt = new Date('2026-12-20T12:00:00Z');
+      mockPrisma.session.findFirst
+        .mockResolvedValueOnce(null) // no existing session with same familyId
+        .mockResolvedValueOnce(null) // no prior session matching deviceLabel + ipAddress
+        .mockResolvedValueOnce({ id: 'prior-session' }); // user has prior session
+      mockPrisma.session.create.mockResolvedValue({
+        id: 'session-new',
+        userId: 'user-1',
+        jti: 'jti-new',
+        familyId: 'family-new',
+        deviceLabel: 'Chrome on macOS',
+        ipAddress: '203.0.113.10',
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/120.0.0.0',
+        createdAt,
+        expiresAt,
+      });
+
+      await service.createSession({
+        userId: 'user-1',
+        jti: 'jti-new',
+        familyId: 'family-new',
+        expiresAt,
+        meta: {
+          userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/120.0.0.0',
+          ipAddress: '203.0.113.10',
+        },
+      });
+
+      expect(mockNotifications.notifyUser).toHaveBeenCalledWith(
+        'user-1',
+        NotificationType.NEW_DEVICE_LOGIN,
+        'New login from an unrecognized device',
+        expect.stringContaining('https://app.hamplard.test/settings/sessions'),
+        expect.objectContaining({
+          sessionId: 'session-new',
+          deviceLabel: 'Chrome on macOS',
+          ipAddress: '203.0.113.10',
+          sessionsUrl: 'https://app.hamplard.test/settings/sessions',
+        }),
+      );
+      expect(mockNotifications.notifyUser.mock.calls[0][3]).toContain('Chrome on macOS');
+      expect(mockNotifications.notifyUser.mock.calls[0][3]).toContain('203.0.113.10');
+    });
+
+    it('does not notify when logging in from a known device label and IP', async () => {
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+      mockPrisma.session.findFirst
+        .mockResolvedValueOnce(null) // no existing session with same familyId
+        .mockResolvedValueOnce({ id: 'session-existing' }); // matching deviceLabel + ipAddress
+      mockPrisma.session.create.mockResolvedValue({ id: 'session-2', expiresAt });
+
+      await service.createSession({
+        userId: 'user-1',
+        jti: 'jti-2',
+        familyId: 'family-2',
+        expiresAt,
+        meta: {
+          userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/120.0.0.0',
+          ipAddress: '127.0.0.1',
+        },
+      });
+
+      expect(mockNotifications.notifyUser).not.toHaveBeenCalled();
+    });
+
+    it('does not notify on the user’s very first session', async () => {
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+      mockPrisma.session.findFirst
+        .mockResolvedValueOnce(null) // same family
+        .mockResolvedValueOnce(null) // matching device/IP
+        .mockResolvedValueOnce(null); // no prior sessions at all
+      mockPrisma.session.create.mockResolvedValue({ id: 'session-1', expiresAt });
+
+      await service.createSession({
+        userId: 'user-1',
+        jti: 'jti-1',
+        familyId: 'family-1',
+        expiresAt,
+        meta: {
+          userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/120.0.0.0',
+          ipAddress: '127.0.0.1',
+        },
+      });
+
+      expect(mockNotifications.notifyUser).not.toHaveBeenCalled();
+    });
+
+    it('does not notify on token refresh within an existing session family', async () => {
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+      mockPrisma.session.findFirst.mockResolvedValueOnce({ id: 'session-family-1' });
+      mockPrisma.session.create.mockResolvedValue({ id: 'session-refreshed', expiresAt });
+
+      await service.createSession({
+        userId: 'user-1',
+        jti: 'jti-refresh',
+        familyId: 'family-1',
+        expiresAt,
+        meta: {
+          userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0) Safari/604.1',
+          ipAddress: '198.51.100.42',
+        },
+      });
+
+      expect(mockNotifications.notifyUser).not.toHaveBeenCalled();
+    });
+
+    it('still returns the created session if notification delivery fails', async () => {
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+      mockPrisma.session.findFirst
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ id: 'prior-session' });
+      mockPrisma.session.create.mockResolvedValue({
+        id: 'session-new',
+        userId: 'user-1',
+        jti: 'jti-new',
+        deviceLabel: 'Firefox on Linux',
+        ipAddress: '203.0.113.50',
+        userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Firefox/120.0',
+        expiresAt,
+      });
+      mockNotifications.notifyUser.mockRejectedValueOnce(new Error('queue down'));
+
+      await expect(
+        service.createSession({
+          userId: 'user-1',
+          jti: 'jti-new',
+          familyId: 'family-new',
+          expiresAt,
+          meta: {
+            userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Firefox/120.0',
+            ipAddress: '203.0.113.50',
+          },
+        }),
+      ).resolves.toEqual(expect.objectContaining({ id: 'session-new' }));
     });
   });
 

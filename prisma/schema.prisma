@@ -103,6 +103,7 @@ enum NotificationType {
   COURSE_INTEREST_REMINDER
   COURSE_ANNOUNCEMENT   // instructor announcement to enrolled students
   COURSE_SUBMITTED_FOR_REVIEW // for admins
+  NEW_DEVICE_LOGIN      // security alert on login from a new device/IP
 }
 
 enum RefundStatus {
