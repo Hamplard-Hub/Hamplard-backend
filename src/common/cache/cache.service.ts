@@ -2,6 +2,7 @@
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import Redis from 'ioredis';
+import { silentError } from '../utils/silent-error';
 
 const DEFAULT_TTL_SECONDS = 60;
 
@@ -33,7 +34,7 @@ export class CacheService implements OnModuleDestroy {
   }
 
   async onModuleDestroy() {
-    await this.redis.quit().catch(() => undefined);
+    await this.redis.quit().catch(silentError(this.logger, 'Redis quit'));
   }
 
   /**
@@ -73,7 +74,7 @@ export class CacheService implements OnModuleDestroy {
   }
 
   async del(key: string): Promise<void> {
-    await this.redis.del(key).catch(() => undefined);
+    await this.redis.del(key).catch(silentError(this.logger, 'Cache delete', key));
   }
 
   /** Invalidates every cached entry under a namespace, e.g. on content updates. */

@@ -1,6 +1,7 @@
 // sessions.service.ts — issue #69: session and device management
-import { Injectable, NotFoundException, ForbiddenException } from '@nestjs/common';
+import { Injectable, NotFoundException, ForbiddenException, Logger } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { silentError } from '../../common/utils/silent-error';
 
 export interface DeviceMetadata {
   userAgent?: string;
@@ -30,6 +31,8 @@ function parseDeviceLabel(userAgent?: string): string | undefined {
 
 @Injectable()
 export class SessionsService {
+  private readonly logger = new Logger(SessionsService.name);
+
   constructor(private readonly prisma: PrismaService) {}
 
   async createSession(params: {
@@ -63,7 +66,7 @@ export class SessionsService {
   async touchLastActive(jti: string): Promise<void> {
     await this.prisma.session
       .updateMany({ where: { jti, revokedAt: null }, data: { lastActiveAt: new Date() } })
-      .catch(() => undefined);
+      .catch(silentError(this.logger, 'Session touch', jti));
   }
 
   async listSessions(userId: string, currentJti?: string) {

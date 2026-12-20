@@ -1,9 +1,12 @@
-import { Injectable, ExecutionContext, UnauthorizedException } from '@nestjs/common';
+import { Injectable, ExecutionContext, UnauthorizedException, Logger } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
 import { PrismaService } from '../prisma/prisma.service';
+import { silentError } from '../utils/silent-error';
 
 @Injectable()
 export class JwtAuthGuard extends AuthGuard('jwt') {
+    private readonly logger = new Logger(JwtAuthGuard.name);
+
     constructor(private readonly prisma: PrismaService) {
         super();
     }
@@ -41,7 +44,7 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
 
                 this.prisma.session
                     .update({ where: { jti: user.jti }, data: { lastActiveAt: new Date() } })
-                    .catch(() => undefined);
+                    .catch(silentError(this.logger, 'Session activity update', user.jti));
             }
         }
 
