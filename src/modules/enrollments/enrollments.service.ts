@@ -78,9 +78,10 @@ export class EnrollmentsService {
     // PRE-CHECK #0B/#0C/#403: Verify the tx on-chain comprehensively
     // and get verified amount (not from request body)
     // ------------------------------------------------------------------
-    const verifiedAmountPaid = await this.verifyPaymentTransaction(
+    const verifiedTx = await this.verifyPaymentTransactionDetails(
       txHash, studentId, courseId, quote.total,
     );
+    const verifiedAmountPaid = verifiedTx.amountPaid;
 
     // Issue #333: the paid amount must match the quote exactly (to the cent)
     if (Math.abs(verifiedAmountPaid - quote.total) >= 0.005) {
@@ -127,6 +128,9 @@ export class EnrollmentsService {
             courseId,
             txHash,
             amountPaid: new Prisma.Decimal(verifiedAmountPaid),
+            // Issue #638: on-chain expiry, null when the contract reports none.
+            expiryLedger: verifiedTx.expiryLedger,
+            expiresAt: verifiedTx.expiresAt,
             ...buildPricingSnapshot(course, verifiedAmountPaid),
             platformFeePercent: course.platformFeePercent,
             listPrice: new Prisma.Decimal(quote.listPrice),
@@ -258,6 +262,18 @@ export class EnrollmentsService {
     courseId: string,
     expectedAmount?: number,
   ): Promise<number> {
+    return (
+      await this.verifyPaymentTransactionDetails(txHash, studentId, courseId, expectedAmount)
+    ).amountPaid;
+  }
+
+  /** Same checks as verifyPaymentTransaction, also returning on-chain expiry (issue #638). */
+  async verifyPaymentTransactionDetails(
+    txHash: string,
+    studentId: string,
+    courseId: string,
+    expectedAmount?: number,
+  ): Promise<{ amountPaid: number; expiryLedger: number | null; expiresAt: Date | null }> {
     // First check if payment has already been used (issue #240)
     const existingPayment = await this.prisma.payment.findUnique({
       where: { txHash },
@@ -296,7 +312,11 @@ export class EnrollmentsService {
         expectedAmount ?? Number(course.price),
       );
 
-      return verified.amountPaid;
+      return {
+        amountPaid: verified.amountPaid,
+        expiryLedger: verified.expiryLedger ?? null,
+        expiresAt: verified.expiresAt ?? null,
+      };
     } catch (error) {
       // Re-throw as BadRequestException with more user-friendly message
       if (error.message.includes('mismatch')) {
