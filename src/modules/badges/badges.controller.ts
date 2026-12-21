@@ -91,9 +91,9 @@ export class BadgesController {
   }
 
   @Get('catalog/active')
-  @ApiOperation({ summary: 'List active badges available for awarding' })
-  getActiveBadges() {
-    return this.badgesService.getActiveBadges();
+  @ApiOperation({ summary: 'List active badges available for awarding (paginated)' })
+  getActiveBadges(@Query() pagination: PaginationQueryDto) {
+    return this.badgesService.getActiveBadges(pagination.page, pagination.limit);
   }
 
   @Post('catalog')
@@ -132,8 +132,15 @@ export class BadgesController {
   }
 
   @Get('students/:studentId/showcase')
-  @ApiOperation({ summary: 'List badges earned by a student' })
-  getStudentShowcase(@Param('studentId') studentId: string) {
-    return this.badgesService.getStudentShowcase(studentId);
+  @ApiOperation({ summary: 'List badges earned by a student (paginated)' })
+  getStudentShowcase(
+    @Param('studentId') studentId: string,
+    @Query() pagination: PaginationQueryDto,
+  ) {
+    return this.badgesService.getStudentShowcase(
+      studentId,
+      pagination.page,
+      pagination.limit,
+    );
   }
 }

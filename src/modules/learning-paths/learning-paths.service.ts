@@ -12,6 +12,14 @@ import { PathCertificatesService } from '../certificates/path-certificates.servi
 import { CreatePathDto } from './dto/create-path.dto';
 import { UpdatePathDto } from './dto/update-path.dto';
 
+const QUERY_BATCH_SIZE = 500;
+
+function* chunked<T>(items: T[], size = QUERY_BATCH_SIZE): Generator<T[]> {
+  for (let offset = 0; offset < items.length; offset += size) {
+    yield items.slice(offset, offset + size);
+  }
+}
+
 @Injectable()
 export class LearningPathsService {
   private readonly logger = new Logger(LearningPathsService.name);
@@ -37,6 +45,33 @@ export class LearningPathsService {
       .replace(/[\s\W]+/g, '-')
       .replace(/-{2,}/g, '-')
       .replace(/^-+|-+$/g, '');
+  }
+
+  private async findCoursePrerequisiteRows(
+    where: Prisma.CoursePrerequisiteWhereInput,
+  ) {
+    const rows: { id: string; courseId: string; prerequisiteId: string }[] = [];
+    let lastId: string | undefined;
+
+    while (true) {
+      const batch = await this.prisma.coursePrerequisite.findMany({
+        where: { ...where, ...(lastId ? { id: { gt: lastId } } : {}) },
+        orderBy: { id: 'asc' },
+        select: { id: true, courseId: true, prerequisiteId: true },
+        take: QUERY_BATCH_SIZE,
+      });
+      if (batch.length === 0) {
+        break;
+      }
+
+      rows.push(...batch);
+      lastId = batch[batch.length - 1].id;
+      if (batch.length < QUERY_BATCH_SIZE) {
+        break;
+      }
+    }
+
+    return rows;
   }
 
   private async findPathOrThrow(id: string) {
@@ -75,13 +110,18 @@ export class LearningPathsService {
    */
   private async validateOrderedCourses(courseIds: string[]) {
     const uniqueIds = [...new Set(courseIds)];
+    const courses: { id: string; title: string; status: string }[] = [];
+    for (const idBatch of chunked(uniqueIds)) {
+      const batch = await this.prisma.course.findMany({
+        where: { id: { in: idBatch } },
+        select: { id: true, title: true, status: true },
+        take: idBatch.length,
+      });
+      courses.push(...batch);
+    }
 
-    const courses = await this.prisma.course.findMany({
-      where: { id: { in: uniqueIds } },
-      select: { id: true, title: true, status: true },
-    });
-
-    const missing = uniqueIds.filter((id) => !courses.some((c) => c.id === id));
+    const foundIds = new Set(courses.map(({ id }) => id));
+    const missing = uniqueIds.filter((id) => !foundIds.has(id));
     if (missing.length) {
       throw new NotFoundException(`Unknown course ID(s): ${missing.join(', ')}`);
     }
@@ -96,10 +136,16 @@ export class LearningPathsService {
     }
 
     const positionOf = new Map(uniqueIds.map((id, i) => [id, i]));
-    const rows = await this.prisma.coursePrerequisite.findMany({
-      where: { courseId: { in: uniqueIds }, prerequisiteId: { in: uniqueIds } },
-      select: { courseId: true, prerequisiteId: true },
-    });
+    const rows: { courseId: string; prerequisiteId: string }[] = [];
+    for (const courseIdBatch of chunked(uniqueIds)) {
+      for (const prerequisiteIdBatch of chunked(uniqueIds)) {
+        const batch = await this.findCoursePrerequisiteRows({
+          courseId: { in: courseIdBatch },
+          prerequisiteId: { in: prerequisiteIdBatch },
+        });
+        rows.push(...batch);
+      }
+    }
 
     const violations = rows.filter(
       (r) => (positionOf.get(r.prerequisiteId) ?? 0) > (positionOf.get(r.courseId) ?? 0),
@@ -383,15 +429,21 @@ export class LearningPathsService {
     const courseIds = [
       ...new Set(enrollments.flatMap((e) => e.path.courses.map((c) => c.courseId))),
     ];
-    const completed = await this.prisma.enrollment.findMany({
-      where: {
-        studentId,
-        courseId: { in: courseIds },
-        status: EnrollmentStatus.COMPLETED,
-      },
-      select: { courseId: true },
-    });
-    const completedIds = new Set(completed.map((e) => e.courseId));
+    const completedIds = new Set<string>();
+    for (const courseIdBatch of chunked(courseIds)) {
+      const completed = await this.prisma.enrollment.findMany({
+        where: {
+          studentId,
+          courseId: { in: courseIdBatch },
+          status: EnrollmentStatus.COMPLETED,
+        },
+        select: { courseId: true },
+        take: courseIdBatch.length,
+      });
+      for (const enrollment of completed) {
+        completedIds.add(enrollment.courseId);
+      }
+    }
 
     const data = enrollments.map(({ enrolledAt, completedAt, path }) => {
       const { courses, certificates, ...details } = path;
@@ -435,22 +487,32 @@ export class LearningPathsService {
 
     const courseIds = path.courses.map((pc) => pc.courseId);
 
-    const [enrollments, prereqRows] = await Promise.all([
-      this.prisma.enrollment.findMany({
-        where: { studentId, courseId: { in: courseIds } },
-        select: {
-          courseId: true,
-          status: true,
-          progressPercent: true,
-          enrolledAt: true,
-          completedAt: true,
-        },
-      }),
-      this.prisma.coursePrerequisite.findMany({
-        where: { courseId: { in: courseIds } },
-        select: { courseId: true, prerequisiteId: true },
-      }),
-    ]);
+    const enrollments: {
+      courseId: string;
+      status: EnrollmentStatus;
+      progressPercent: number;
+      enrolledAt: Date;
+      completedAt: Date | null;
+    }[] = [];
+    const prereqRows: { courseId: string; prerequisiteId: string }[] = [];
+    for (const courseIdBatch of chunked(courseIds)) {
+      const [enrollmentBatch, prerequisiteBatch] = await Promise.all([
+        this.prisma.enrollment.findMany({
+          where: { studentId, courseId: { in: courseIdBatch } },
+          select: {
+            courseId: true,
+            status: true,
+            progressPercent: true,
+            enrolledAt: true,
+            completedAt: true,
+          },
+          take: courseIdBatch.length,
+        }),
+        this.findCoursePrerequisiteRows({ courseId: { in: courseIdBatch } }),
+      ]);
+      enrollments.push(...enrollmentBatch);
+      prereqRows.push(...prerequisiteBatch);
+    }
 
     const byCourse = new Map(enrollments.map((e) => [e.courseId, e]));
     const completedCourseIds = new Set(

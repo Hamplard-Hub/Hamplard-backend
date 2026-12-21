@@ -12,6 +12,8 @@ import { CertificatesService } from '../certificates/certificates.service';
 import { PathCertificatesService } from '../certificates/path-certificates.service';
 import { QueueService } from '../../common/queue/queue.service';
 
+const QUERY_BATCH_SIZE = 500;
+
 @Injectable()
 export class LessonsService {
   private readonly logger = new Logger(LessonsService.name);
@@ -185,22 +187,40 @@ export class LessonsService {
     user?: { id?: string; stellarAddress?: string; role?: string },
   ) {
     const module = await this.verifyModuleOwnership(moduleId, user);
-
-    const lessons = await this.prisma.lesson.findMany({
-      where: { moduleId },
-      select: { id: true },
-    });
-    const lessonIds = lessons.map((l) => l.id);
+    let deletedLessons = 0;
 
     await this.prisma.$transaction(async (tx) => {
-      await this.purgeLessons(tx, lessonIds);
+      let lastLessonId: string | undefined;
+      while (true) {
+        const lessons = await tx.lesson.findMany({
+          where: {
+            moduleId,
+            ...(lastLessonId ? { id: { gt: lastLessonId } } : {}),
+          },
+          orderBy: { id: 'asc' },
+          select: { id: true },
+          take: QUERY_BATCH_SIZE,
+        });
+        if (lessons.length === 0) {
+          break;
+        }
+
+        const lessonIds = lessons.map(({ id }) => id);
+        await this.purgeLessons(tx, lessonIds);
+        deletedLessons += lessons.length;
+        lastLessonId = lessonIds[lessonIds.length - 1];
+        if (lessons.length < QUERY_BATCH_SIZE) {
+          break;
+        }
+      }
+
       await tx.courseModule.delete({ where: { id: moduleId } });
       await this.syncCourseCounters(tx, module.courseId);
     });
 
     await this.dripSchedule.resyncCourseSchedules(module.courseId);
 
-    return { success: true, id: moduleId, deletedLessons: lessonIds.length };
+    return { success: true, id: moduleId, deletedLessons };
   }
 
   async updateLesson(
@@ -291,11 +311,24 @@ export class LessonsService {
       throw new BadRequestException('Duplicate IDs in reorder payload');
     }
 
-    const courseModules = await this.prisma.courseModule.findMany({
-      where: { courseId },
-      select: { id: true },
-    });
-    const courseModuleIds = new Set(courseModules.map((m) => m.id));
+    const requestedModuleIds = [
+      ...new Set([
+        ...moduleIds,
+        ...lessons.flatMap((lesson) => lesson.moduleId ? [lesson.moduleId] : []),
+      ]),
+    ];
+    const courseModuleIds = new Set<string>();
+    for (let offset = 0; offset < requestedModuleIds.length; offset += QUERY_BATCH_SIZE) {
+      const moduleIdBatch = requestedModuleIds.slice(offset, offset + QUERY_BATCH_SIZE);
+      const courseModules = await this.prisma.courseModule.findMany({
+        where: { courseId, id: { in: moduleIdBatch } },
+        select: { id: true },
+        take: moduleIdBatch.length,
+      });
+      for (const { id } of courseModules) {
+        courseModuleIds.add(id);
+      }
+    }
 
     for (const m of modules) {
       if (!courseModuleIds.has(m.id)) {
@@ -309,11 +342,19 @@ export class LessonsService {
     }
 
     if (lessonIds.length > 0) {
-      const courseLessons = await this.prisma.lesson.findMany({
-        where: { id: { in: lessonIds }, module: { courseId } },
-        select: { id: true },
-      });
-      if (courseLessons.length !== lessonIds.length) {
+      const courseLessonIds = new Set<string>();
+      for (let offset = 0; offset < lessonIds.length; offset += QUERY_BATCH_SIZE) {
+        const lessonIdBatch = lessonIds.slice(offset, offset + QUERY_BATCH_SIZE);
+        const courseLessons = await this.prisma.lesson.findMany({
+          where: { id: { in: lessonIdBatch }, module: { courseId } },
+          select: { id: true },
+          take: lessonIdBatch.length,
+        });
+        for (const { id } of courseLessons) {
+          courseLessonIds.add(id);
+        }
+      }
+      if (courseLessonIds.size !== lessonIds.length) {
         throw new BadRequestException('One or more lessons do not belong to this course');
       }
     }
@@ -339,9 +380,11 @@ export class LessonsService {
     return this.prisma.courseModule.findMany({
       where: { courseId },
       orderBy: { position: 'asc' },
+      take: QUERY_BATCH_SIZE,
       include: {
         lessons: {
           orderBy: { position: 'asc' },
+          take: QUERY_BATCH_SIZE,
           select: { id: true, title: true, position: true, moduleId: true },
         },
       },
@@ -413,11 +456,28 @@ export class LessonsService {
       return { courses: 1, results: [{ courseId, ...counters }] };
     }
 
-    const courses = await this.prisma.course.findMany({ select: { id: true } });
     const results: { courseId: string; totalLessons: number; totalDuration: number }[] = [];
-    for (const course of courses) {
-      const counters = await this.recomputeCourseCounters(course.id);
-      results.push({ courseId: course.id, ...counters });
+    let lastCourseId: string | undefined;
+    while (true) {
+      const courses = await this.prisma.course.findMany({
+        where: lastCourseId ? { id: { gt: lastCourseId } } : {},
+        orderBy: { id: 'asc' },
+        select: { id: true },
+        take: QUERY_BATCH_SIZE,
+      });
+      if (courses.length === 0) {
+        break;
+      }
+
+      for (const course of courses) {
+        const counters = await this.recomputeCourseCounters(course.id);
+        results.push({ courseId: course.id, ...counters });
+      }
+
+      lastCourseId = courses[courses.length - 1].id;
+      if (courses.length < QUERY_BATCH_SIZE) {
+        break;
+      }
     }
     return { courses: results.length, results };
   }
@@ -671,6 +731,7 @@ export class LessonsService {
       where: { enrollmentId },
       include: { lesson: { select: { title: true, position: true } } },
       orderBy: { lesson: { position: 'asc' } },
+      take: QUERY_BATCH_SIZE,
     });
   }
 
