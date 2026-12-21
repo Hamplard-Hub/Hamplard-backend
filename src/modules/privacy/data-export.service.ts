@@ -28,6 +28,29 @@ const EXPORT_RETENTION_DAYS = 7;
 
 /** One in-flight or recently created export per user at a time. */
 const COOLDOWN_HOURS = 24;
+const EXPORT_BATCH_SIZE = 500;
+
+async function fetchExportRows<T extends { id: string }>(
+  fetchBatch: (cursor: string | undefined) => Promise<T[]>,
+): Promise<T[]> {
+  const rows: T[] = [];
+  let cursor: string | undefined;
+
+  while (true) {
+    const batch = await fetchBatch(cursor);
+    if (batch.length === 0) {
+      break;
+    }
+
+    rows.push(...batch);
+    cursor = batch[batch.length - 1].id;
+    if (batch.length < EXPORT_BATCH_SIZE) {
+      break;
+    }
+  }
+
+  return rows;
+}
 
 /**
  * Sections compiled from across the modules. Each key maps to the Prisma
@@ -38,65 +61,120 @@ const COOLDOWN_HOURS = 24;
  */
 const EXPORT_SECTIONS = {
   enrollments: (prisma: PrismaService, userId: string) =>
-    prisma.enrollment.findMany({
-      where: { studentId: userId },
-      select: {
-        id: true,
-        courseId: true,
-        amountPaid: true,
-        txHash: true,
-        status: true,
-        progressPercent: true,
-        enrolledAt: true,
-        completedAt: true,
-      },
-    }),
+    fetchExportRows((cursor) =>
+      prisma.enrollment.findMany({
+        where: { studentId: userId },
+        orderBy: { id: 'asc' },
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+        take: EXPORT_BATCH_SIZE,
+        select: {
+          id: true,
+          courseId: true,
+          amountPaid: true,
+          txHash: true,
+          status: true,
+          progressPercent: true,
+          enrolledAt: true,
+          completedAt: true,
+        },
+      }),
+    ),
   lessonProgress: (prisma: PrismaService, userId: string) =>
-    prisma.lessonProgress.findMany({
-      where: { enrollment: { studentId: userId } },
-      select: { id: true, lessonId: true, completed: true, watchedSecs: true, completedAt: true },
-    }),
+    fetchExportRows((cursor) =>
+      prisma.lessonProgress.findMany({
+        where: { enrollment: { studentId: userId } },
+        orderBy: { id: 'asc' },
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+        take: EXPORT_BATCH_SIZE,
+        select: {
+          id: true,
+          lessonId: true,
+          completed: true,
+          watchedSecs: true,
+          completedAt: true,
+        },
+      }),
+    ),
   certificates: (prisma: PrismaService, userId: string) =>
-    prisma.certificate.findMany({
-      where: { studentId: userId },
-      select: { id: true, courseId: true, courseTitle: true, issuedAt: true, isRevoked: true },
-    }),
+    fetchExportRows((cursor) =>
+      prisma.certificate.findMany({
+        where: { studentId: userId },
+        orderBy: { id: 'asc' },
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+        take: EXPORT_BATCH_SIZE,
+        select: { id: true, courseId: true, courseTitle: true, issuedAt: true, isRevoked: true },
+      }),
+    ),
   reviews: (prisma: PrismaService, userId: string) =>
-    prisma.courseReview.findMany({
-      where: { studentId: userId },
-      select: { id: true, courseId: true, rating: true, comment: true, createdAt: true },
-    }),
+    fetchExportRows((cursor) =>
+      prisma.courseReview.findMany({
+        where: { studentId: userId },
+        orderBy: { id: 'asc' },
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+        take: EXPORT_BATCH_SIZE,
+        select: { id: true, courseId: true, rating: true, comment: true, createdAt: true },
+      }),
+    ),
   wishlistItems: (prisma: PrismaService, userId: string) =>
-    prisma.wishlistItem.findMany({
-      where: { studentId: userId },
-      select: { id: true, courseId: true, createdAt: true },
-    }),
+    fetchExportRows((cursor) =>
+      prisma.wishlistItem.findMany({
+        where: { studentId: userId },
+        orderBy: { id: 'asc' },
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+        take: EXPORT_BATCH_SIZE,
+        select: { id: true, courseId: true, createdAt: true },
+      }),
+    ),
   notifications: (prisma: PrismaService, userId: string) =>
-    prisma.notification.findMany({
-      where: { userId },
-      select: { id: true, type: true, title: true, message: true, read: true, createdAt: true },
-      orderBy: { createdAt: 'desc' },
-    }),
+    fetchExportRows((cursor) =>
+      prisma.notification.findMany({
+        where: { userId },
+        select: { id: true, type: true, title: true, message: true, read: true, createdAt: true },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+        take: EXPORT_BATCH_SIZE,
+      }),
+    ),
   referralRewards: (prisma: PrismaService, userId: string) =>
-    prisma.referralReward.findMany({
-      where: { beneficiaryId: userId },
-      select: { id: true, kind: true, status: true, issuedAt: true, redeemedAt: true },
-    }),
+    fetchExportRows((cursor) =>
+      prisma.referralReward.findMany({
+        where: { beneficiaryId: userId },
+        orderBy: { id: 'asc' },
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+        take: EXPORT_BATCH_SIZE,
+        select: { id: true, kind: true, status: true, issuedAt: true, redeemedAt: true },
+      }),
+    ),
   invoices: (prisma: PrismaService, userId: string) =>
-    prisma.invoice.findMany({
-      where: { studentId: userId },
-      select: { id: true, invoiceNumber: true, amount: true, txHash: true, issuedAt: true },
-    }),
+    fetchExportRows((cursor) =>
+      prisma.invoice.findMany({
+        where: { studentId: userId },
+        orderBy: { id: 'asc' },
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+        take: EXPORT_BATCH_SIZE,
+        select: { id: true, invoiceNumber: true, amount: true, txHash: true, issuedAt: true },
+      }),
+    ),
   disputes: (prisma: PrismaService, userId: string) =>
-    prisma.dispute.findMany({
-      where: { filedById: userId },
-      select: { id: true, referenceType: true, referenceId: true, status: true, createdAt: true },
-    }),
+    fetchExportRows((cursor) =>
+      prisma.dispute.findMany({
+        where: { filedById: userId },
+        orderBy: { id: 'asc' },
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+        take: EXPORT_BATCH_SIZE,
+        select: { id: true, referenceType: true, referenceId: true, status: true, createdAt: true },
+      }),
+    ),
   payoutRequests: (prisma: PrismaService, userId: string) =>
-    prisma.payout.findMany({
-      where: { instructorId: userId },
-      select: { id: true, amount: true, currency: true, status: true, createdAt: true },
-    }),
+    fetchExportRows((cursor) =>
+      prisma.payout.findMany({
+        where: { instructorId: userId },
+        orderBy: { id: 'asc' },
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+        take: EXPORT_BATCH_SIZE,
+        select: { id: true, amount: true, currency: true, status: true, createdAt: true },
+      }),
+    ),
 } as const;
 
 type ExportSectionKey = keyof typeof EXPORT_SECTIONS;

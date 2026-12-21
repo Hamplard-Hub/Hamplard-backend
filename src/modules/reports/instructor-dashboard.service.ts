@@ -3,6 +3,34 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { InstructorDashboardQueryDto } from './dto/instructor-dashboard-query.dto';
 
+const DASHBOARD_BATCH_SIZE = 500;
+
+function* chunked<T>(items: T[], size = DASHBOARD_BATCH_SIZE): Generator<T[]> {
+  for (let offset = 0; offset < items.length; offset += size) {
+    yield items.slice(offset, offset + size);
+  }
+}
+
+async function processBatches<T extends { id: string }>(
+  fetchBatch: (cursor: string | undefined) => Promise<T[]>,
+  processBatch: (batch: T[]) => void | Promise<void>,
+): Promise<void> {
+  let cursor: string | undefined;
+
+  while (true) {
+    const batch = await fetchBatch(cursor);
+    if (batch.length === 0) {
+      break;
+    }
+
+    await processBatch(batch);
+    cursor = batch[batch.length - 1].id;
+    if (batch.length < DASHBOARD_BATCH_SIZE) {
+      break;
+    }
+  }
+}
+
 interface ResolvedPeriod {
   from: Date | null;
   to: Date | null;
@@ -66,11 +94,20 @@ export class InstructorDashboardService {
 
     const period = this.resolvePeriod(dto);
 
-    // Get all courses for this instructor
-    const courses = await this.prisma.course.findMany({
-      where: { instructorAddress: instructor.stellarAddress ?? '__none__' },
-      select: { id: true, title: true },
-    });
+    const courses: { id: string; title: string }[] = [];
+    await processBatches(
+      (cursor) =>
+        this.prisma.course.findMany({
+          where: { instructorAddress: instructor.stellarAddress ?? '__none__' },
+          orderBy: { id: 'asc' },
+          ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+          take: DASHBOARD_BATCH_SIZE,
+          select: { id: true, title: true },
+        }),
+      (batch) => {
+        courses.push(...batch);
+      },
+    );
 
     if (courses.length === 0) {
       return {
@@ -197,14 +234,6 @@ export class InstructorDashboardService {
   ): Promise<
     Record<string, { total: number; completed: number; active: number }>
   > {
-    const enrollments = await this.prisma.enrollment.findMany({
-      where: {
-        courseId: { in: courseIds },
-        ...this.dateFilter('enrolledAt', period),
-      },
-      select: { courseId: true, status: true },
-    });
-
     const result: Record<string, { total: number; completed: number; active: number }> =
       {};
 
@@ -212,13 +241,30 @@ export class InstructorDashboardService {
       result[courseId] = { total: 0, completed: 0, active: 0 };
     }
 
-    for (const enrollment of enrollments) {
-      result[enrollment.courseId].total++;
-      if (enrollment.status === 'COMPLETED') {
-        result[enrollment.courseId].completed++;
-      } else if (enrollment.status === 'ACTIVE') {
-        result[enrollment.courseId].active++;
-      }
+    for (const courseIdBatch of chunked(courseIds)) {
+      await processBatches(
+        (cursor) =>
+          this.prisma.enrollment.findMany({
+            where: {
+              courseId: { in: courseIdBatch },
+              ...this.dateFilter('enrolledAt', period),
+            },
+            orderBy: { id: 'asc' },
+            ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+            take: DASHBOARD_BATCH_SIZE,
+            select: { id: true, courseId: true, status: true },
+          }),
+        (batch) => {
+          for (const enrollment of batch) {
+            result[enrollment.courseId].total++;
+            if (enrollment.status === 'COMPLETED') {
+              result[enrollment.courseId].completed++;
+            } else if (enrollment.status === 'ACTIVE') {
+              result[enrollment.courseId].active++;
+            }
+          }
+        },
+      );
     }
 
     return result;
@@ -232,27 +278,37 @@ export class InstructorDashboardService {
     courseIds: string[],
     period: ResolvedPeriod,
   ): Promise<Record<string, { average: number; count: number }>> {
-    const reviews = await this.prisma.courseReview.groupBy({
-      by: ['courseId'],
-      where: {
-        courseId: { in: courseIds },
-        ...this.dateFilter('createdAt', period),
-      },
-      _avg: { rating: true },
-      _count: { _all: true },
-    });
-
     const result: Record<string, { average: number; count: number }> = {};
+    const totalRatings: Record<string, number> = {};
 
     for (const courseId of courseIds) {
       result[courseId] = { average: 0, count: 0 };
+      totalRatings[courseId] = 0;
     }
 
-    for (const review of reviews) {
-      result[review.courseId] = {
-        average: this.toNumber(review._avg.rating ?? 0),
-        count: review._count._all,
-      };
+    for (const courseIdBatch of chunked(courseIds)) {
+      const reviews = await this.prisma.courseReview.groupBy({
+        by: ['courseId'],
+        where: {
+          courseId: { in: courseIdBatch },
+          ...this.dateFilter('createdAt', period),
+        },
+        _avg: { rating: true },
+        _count: { _all: true },
+      });
+
+      for (const review of reviews) {
+        const count = review._count._all;
+        totalRatings[review.courseId] +=
+          this.toNumber(review._avg.rating ?? 0) * count;
+        result[review.courseId].count += count;
+      }
+    }
+
+    for (const courseId of courseIds) {
+      if (result[courseId].count > 0) {
+        result[courseId].average = totalRatings[courseId] / result[courseId].count;
+      }
     }
 
     return result;
@@ -266,76 +322,88 @@ export class InstructorDashboardService {
     courseIds: string[],
     period: ResolvedPeriod,
   ): Promise<Record<string, { averageScore: number | null }>> {
-    // Get modules and lessons for the courses
-    const modules = await this.prisma.courseModule.findMany({
-      where: { courseId: { in: courseIds } },
-      select: { id: true, courseId: true },
-    });
-
-    const moduleIds = modules.map((m) => m.id);
-
-    if (moduleIds.length === 0) {
-      const result: Record<string, { averageScore: number | null }> = {};
-      for (const courseId of courseIds) {
-        result[courseId] = { averageScore: null };
-      }
-      return result;
+    const moduleToCourseLookup = new Map<string, string>();
+    const moduleIds: string[] = [];
+    for (const courseIdBatch of chunked(courseIds)) {
+      await processBatches(
+        (cursor) =>
+          this.prisma.courseModule.findMany({
+            where: { courseId: { in: courseIdBatch } },
+            orderBy: { id: 'asc' },
+            ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+            take: DASHBOARD_BATCH_SIZE,
+            select: { id: true, courseId: true },
+          }),
+        (batch) => {
+          for (const module of batch) {
+            moduleIds.push(module.id);
+            moduleToCourseLookup.set(module.id, module.courseId);
+          }
+        },
+      );
     }
 
-    const lessons = await this.prisma.lesson.findMany({
-      where: { moduleId: { in: moduleIds } },
-      select: { id: true, moduleId: true },
-    });
-
-    const lessonIds = lessons.map((l) => l.id);
-
-    if (lessonIds.length === 0) {
-      const result: Record<string, { averageScore: number | null }> = {};
-      for (const courseId of courseIds) {
-        result[courseId] = { averageScore: null };
-      }
-      return result;
-    }
-
-    const quizAttempts = await this.prisma.quizAttempt.groupBy({
-      by: ['lessonId'],
-      where: {
-        lessonId: { in: lessonIds },
-        ...this.dateFilter('attemptedAt', period),
-      },
-      _avg: { score: true },
-    });
-
-    // Map quiz scores back to courses
-    const moduleToCourseLookup = new Map(modules.map((m) => [m.id, m.courseId]));
-    const lessonToModule = new Map(lessons.map((l) => [l.id, l.moduleId]));
     const result: Record<string, { averageScore: number | null }> = {};
-
     for (const courseId of courseIds) {
       result[courseId] = { averageScore: null };
     }
-
-    const courseScores: Record<string, number[]> = {};
-    for (const courseId of courseIds) {
-      courseScores[courseId] = [];
+    if (moduleIds.length === 0) {
+      return result;
     }
 
-    for (const attempt of quizAttempts) {
-      const moduleId = lessonToModule.get(attempt.lessonId);
-      if (moduleId) {
-        const courseId = moduleToCourseLookup.get(moduleId);
+    const lessonToModule = new Map<string, string>();
+    const lessonIds: string[] = [];
+    for (const moduleIdBatch of chunked(moduleIds)) {
+      await processBatches(
+        (cursor) =>
+          this.prisma.lesson.findMany({
+            where: { moduleId: { in: moduleIdBatch } },
+            orderBy: { id: 'asc' },
+            ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+            take: DASHBOARD_BATCH_SIZE,
+            select: { id: true, moduleId: true },
+          }),
+        (batch) => {
+          for (const lesson of batch) {
+            lessonIds.push(lesson.id);
+            lessonToModule.set(lesson.id, lesson.moduleId);
+          }
+        },
+      );
+    }
+    if (lessonIds.length === 0) {
+      return result;
+    }
+
+    const courseScoreTotals: Record<string, { total: number; count: number }> = {};
+    for (const courseId of courseIds) {
+      courseScoreTotals[courseId] = { total: 0, count: 0 };
+    }
+
+    for (const lessonIdBatch of chunked(lessonIds)) {
+      const quizAttempts = await this.prisma.quizAttempt.groupBy({
+        by: ['lessonId'],
+        where: {
+          lessonId: { in: lessonIdBatch },
+          ...this.dateFilter('attemptedAt', period),
+        },
+        _avg: { score: true },
+      });
+
+      for (const attempt of quizAttempts) {
+        const moduleId = lessonToModule.get(attempt.lessonId);
+        const courseId = moduleId ? moduleToCourseLookup.get(moduleId) : undefined;
         if (courseId) {
-          courseScores[courseId].push(this.toNumber(attempt._avg.score ?? 0));
+          courseScoreTotals[courseId].total += this.toNumber(attempt._avg.score ?? 0);
+          courseScoreTotals[courseId].count++;
         }
       }
     }
 
     for (const courseId of courseIds) {
-      if (courseScores[courseId].length > 0) {
-        const avg =
-          courseScores[courseId].reduce((a, b) => a + b, 0) /
-          courseScores[courseId].length;
-        result[courseId].averageScore = this.round(avg);
+      const scores = courseScoreTotals[courseId];
+      if (scores.count > 0) {
+        result[courseId].averageScore = this.round(scores.total / scores.count);
       }
     }
 
@@ -350,56 +418,59 @@ export class InstructorDashboardService {
     courseIds: string[],
     period: ResolvedPeriod,
   ): Promise<Record<string, { averageScore: number | null }>> {
-    const exams = await this.prisma.exam.findMany({
-      where: { courseId: { in: courseIds } },
-      select: { id: true, courseId: true },
-    });
-
-    const examIds = exams.map((e) => e.id);
-
-    if (examIds.length === 0) {
-      const result: Record<string, { averageScore: number | null }> = {};
-      for (const courseId of courseIds) {
-        result[courseId] = { averageScore: null };
-      }
-      return result;
+    const examToCourse = new Map<string, string>();
+    const examIds: string[] = [];
+    for (const courseIdBatch of chunked(courseIds)) {
+      await processBatches(
+        (cursor) =>
+          this.prisma.exam.findMany({
+            where: { courseId: { in: courseIdBatch } },
+            orderBy: { id: 'asc' },
+            ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+            take: DASHBOARD_BATCH_SIZE,
+            select: { id: true, courseId: true },
+          }),
+        (batch) => {
+          for (const exam of batch) {
+            examIds.push(exam.id);
+            examToCourse.set(exam.id, exam.courseId);
+          }
+        },
+      );
     }
 
-    const examAttempts = await this.prisma.examAttempt.groupBy({
-      by: ['examId'],
-      where: {
-        examId: { in: examIds },
-        ...this.dateFilter('attemptedAt', period),
-      },
-      _avg: { score: true },
-    });
-
-    // Map exam scores back to courses
-    const examToCourse = new Map(exams.map((e) => [e.id, e.courseId]));
     const result: Record<string, { averageScore: number | null }> = {};
-
     for (const courseId of courseIds) {
       result[courseId] = { averageScore: null };
     }
-
-    const courseScores: Record<string, number[]> = {};
+    const courseScoreTotals: Record<string, { total: number; count: number }> = {};
     for (const courseId of courseIds) {
-      courseScores[courseId] = [];
+      courseScoreTotals[courseId] = { total: 0, count: 0 };
     }
 
-    for (const attempt of examAttempts) {
-      const courseId = examToCourse.get(attempt.examId);
-      if (courseId) {
-        courseScores[courseId].push(this.toNumber(attempt._avg.score ?? 0));
+    for (const examIdBatch of chunked(examIds)) {
+      const examAttempts = await this.prisma.examAttempt.groupBy({
+        by: ['examId'],
+        where: {
+          examId: { in: examIdBatch },
+          ...this.dateFilter('attemptedAt', period),
+        },
+        _avg: { score: true },
+      });
+
+      for (const attempt of examAttempts) {
+        const courseId = examToCourse.get(attempt.examId);
+        if (courseId) {
+          courseScoreTotals[courseId].total += this.toNumber(attempt._avg.score ?? 0);
+          courseScoreTotals[courseId].count++;
+        }
       }
     }
 
     for (const courseId of courseIds) {
-      if (courseScores[courseId].length > 0) {
-        const avg =
-          courseScores[courseId].reduce((a, b) => a + b, 0) /
-          courseScores[courseId].length;
-        result[courseId].averageScore = this.round(avg);
+      const scores = courseScoreTotals[courseId];
+      if (scores.count > 0) {
+        result[courseId].averageScore = this.round(scores.total / scores.count);
       }
     }
 
@@ -415,13 +486,26 @@ export class InstructorDashboardService {
   ): Promise<
     Record<string, { pending: number; approved: number; rejected: number }>
   > {
-    // Get modules and lessons for courses
-    const modules = await this.prisma.courseModule.findMany({
-      where: { courseId: { in: courseIds } },
-      select: { id: true, courseId: true },
-    });
-
-    const moduleIds = modules.map((m) => m.id);
+    const moduleToCourseLookup = new Map<string, string>();
+    const moduleIds: string[] = [];
+    for (const courseIdBatch of chunked(courseIds)) {
+      await processBatches(
+        (cursor) =>
+          this.prisma.courseModule.findMany({
+            where: { courseId: { in: courseIdBatch } },
+            orderBy: { id: 'asc' },
+            ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+            take: DASHBOARD_BATCH_SIZE,
+            select: { id: true, courseId: true },
+          }),
+        (batch) => {
+          for (const module of batch) {
+            moduleIds.push(module.id);
+            moduleToCourseLookup.set(module.id, module.courseId);
+          }
+        },
+      );
+    }
 
     if (moduleIds.length === 0) {
       const result: Record<
@@ -434,12 +518,26 @@ export class InstructorDashboardService {
       return result;
     }
 
-    const lessons = await this.prisma.lesson.findMany({
-      where: { moduleId: { in: moduleIds } },
-      select: { id: true, moduleId: true },
-    });
-
-    const lessonIds = lessons.map((l) => l.id);
+    const lessonToModule = new Map<string, string>();
+    const lessonIds: string[] = [];
+    for (const moduleIdBatch of chunked(moduleIds)) {
+      await processBatches(
+        (cursor) =>
+          this.prisma.lesson.findMany({
+            where: { moduleId: { in: moduleIdBatch } },
+            orderBy: { id: 'asc' },
+            ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+            take: DASHBOARD_BATCH_SIZE,
+            select: { id: true, moduleId: true },
+          }),
+        (batch) => {
+          for (const lesson of batch) {
+            lessonIds.push(lesson.id);
+            lessonToModule.set(lesson.id, lesson.moduleId);
+          }
+        },
+      );
+    }
 
     if (lessonIds.length === 0) {
       const result: Record<
@@ -452,45 +550,47 @@ export class InstructorDashboardService {
       return result;
     }
 
-    // Get assignment submissions
-    const submissions = await this.prisma.assignmentSubmission.findMany({
-      where: {
-        assignment: {
-          lessonId: { in: lessonIds },
-        },
-      },
-      select: {
-        status: true,
-        assignment: { select: { lessonId: true } },
-      },
-    });
-
-    // Map results back to courses
-    const moduleToCourseLookup = new Map(modules.map((m) => [m.id, m.courseId]));
-    const lessonToModule = new Map(lessons.map((l) => [l.id, l.moduleId]));
+    // Count submissions as each bounded page is read.
     const result: Record<
       string,
       { pending: number; approved: number; rejected: number }
     > = {};
-
     for (const courseId of courseIds) {
       result[courseId] = { pending: 0, approved: 0, rejected: 0 };
     }
 
-    for (const submission of submissions) {
-      const moduleId = lessonToModule.get(submission.assignment.lessonId);
-      if (moduleId) {
-        const courseId = moduleToCourseLookup.get(moduleId);
-        if (courseId) {
-          if (submission.status === 'PENDING') {
-            result[courseId].pending++;
-          } else if (submission.status === 'APPROVED') {
-            result[courseId].approved++;
-          } else if (submission.status === 'REJECTED') {
-            result[courseId].rejected++;
+    for (const lessonIdBatch of chunked(lessonIds)) {
+      await processBatches(
+        (cursor) =>
+          this.prisma.assignmentSubmission.findMany({
+            where: { assignment: { lessonId: { in: lessonIdBatch } } },
+            orderBy: { id: 'asc' },
+            ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+            take: DASHBOARD_BATCH_SIZE,
+            select: {
+              id: true,
+              status: true,
+              assignment: { select: { lessonId: true } },
+            },
+          }),
+        (batch) => {
+          for (const submission of batch) {
+            const moduleId = lessonToModule.get(submission.assignment.lessonId);
+            const courseId = moduleId ? moduleToCourseLookup.get(moduleId) : undefined;
+            if (!courseId) {
+              continue;
+            }
+
+            if (submission.status === 'PENDING') {
+              result[courseId].pending++;
+            } else if (submission.status === 'APPROVED') {
+              result[courseId].approved++;
+            } else if (submission.status === 'REJECTED') {
+              result[courseId].rejected++;
+            }
           }
-        }
-      }
+        },
+      );
     }
 
     return result;
