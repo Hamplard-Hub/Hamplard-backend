@@ -60,7 +60,7 @@ describe('EventsService — ledger checkpoint (Issue #80)', () => {
   };
 
   const mockNotifications = { notifyUser: jest.fn() };
-  const mockCourses = {};
+  const mockCourses = { invalidateCourseCapacity: jest.fn().mockResolvedValue(undefined) };
 
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
@@ -389,7 +389,10 @@ describe('EventsService — poller scheduling & re-entrancy (Issue #229)', () =>
     getLatestLedger: jest.fn().mockResolvedValue(100),
     fetchContractEvents: jest.fn(),
   };
-  const mockCourses = { pauseCourse: jest.fn() };
+  const mockCourses = {
+    pauseCourse: jest.fn(),
+    invalidateCourseCapacity: jest.fn().mockResolvedValue(undefined),
+  };
 
   beforeEach(async () => {
     scheduler = buildMockScheduler();
@@ -591,6 +594,7 @@ describe('EventsService — course status sync via CoursesService (Issue #232)',
     approveCourse: jest.fn().mockResolvedValue(true),
     pauseCourse: jest.fn().mockResolvedValue(true),
     archiveCourse: jest.fn().mockResolvedValue(true),
+    invalidateCourseCapacity: jest.fn().mockResolvedValue(undefined),
   };
 
   const emit = (eventName: string, courseId: string) =>
@@ -653,7 +657,7 @@ describe('EventsService — Soroban ScVal event decoding (Issue #226)', () => {
       update: jest.fn().mockResolvedValue({}),
     },
   };
-  const mockCourses = {};
+  const mockCourses = { invalidateCourseCapacity: jest.fn().mockResolvedValue(undefined) };
   const mockNotifications = { notifyUser: jest.fn() };
   const studentAddress = Keypair.random().publicKey();
   const largeAmount = 9_007_199_254_740_993n;

@@ -3,7 +3,7 @@ import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { CronMonitorService } from '../cron-monitor/cron-monitor.service';
-import { QueueService } from '../queue/queue.service';
+import { QueueService } from '../../common/queue/queue.service';
 import { NotificationType, UserRole } from '@prisma/client';
 import { ConfigureCourseDripDto } from './dto/configure-course-drip.dto';
 import { ConfigureLessonDripDto } from './dto/configure-lesson-drip.dto';
@@ -208,7 +208,7 @@ export class DripScheduleService {
    */
   private async enqueueDripResync(courseId: string) {
     if (this.queueService) {
-      await this.queueService.addJob(DRIP_RESYNC_JOB, { courseId });
+      await this.queueService.enqueueDripResync(courseId);
       return;
     }
 

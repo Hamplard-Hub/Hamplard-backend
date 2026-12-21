@@ -9,6 +9,7 @@ import {
   TransactionBuilder,
   BASE_FEE,
   Keypair,
+  nativeToScVal,
   scValToNative,
   xdr,
 } from '@stellar/stellar-sdk';
@@ -70,7 +71,10 @@ export class StellarService implements OnModuleInit {
       throw new Error('STELLAR_RPC_URL must use HTTP or HTTPS');
     }
 
-    const hostname = parsedRpcUrl.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
+    const hostname = parsedRpcUrl.hostname
+      .replace(/^\[|\]$/g, '')
+      .toLowerCase()
+      .replace(/\.$/, '');
     const isLocalhost =
       hostname === 'localhost' ||
       hostname.endsWith('.localhost') ||
@@ -105,9 +109,15 @@ export class StellarService implements OnModuleInit {
   // RPC ACCESS
   // ----------------------------------------------------------
 
-  getClient(): SorobanRpc.Server      { return this.rpcClient; }
-  getNetworkPassphrase(): string       { return this.networkPassphrase; }
-  getContractId(): string              { return this.contractId; }
+  getClient(): SorobanRpc.Server {
+    return this.rpcClient;
+  }
+  getNetworkPassphrase(): string {
+    return this.networkPassphrase;
+  }
+  getContractId(): string {
+    return this.contractId;
+  }
 
   async getLatestLedger(): Promise<number> {
     const info = await this.rpcClient.getLatestLedger();
@@ -135,7 +145,10 @@ export class StellarService implements OnModuleInit {
         limit: CONTRACT_EVENT_PAGE_LIMIT,
       });
     } catch (error) {
-      this.logger.error(`Failed to fetch events from ${cursor ? 'cursor' : `ledger ${startLedger}`}`, error.message);
+      this.logger.error(
+        `Failed to fetch events from ${cursor ? 'cursor' : `ledger ${startLedger}`}`,
+        error.message,
+      );
       throw error;
     }
   }
@@ -150,7 +163,7 @@ export class StellarService implements OnModuleInit {
    */
   async simulateCall(method: string, args: xdr.ScVal[]): Promise<any> {
     try {
-      const contract    = new Contract(this.contractId);
+      const contract = new Contract(this.contractId);
       const dummyKeypair = Keypair.random();
       const dummyAccount = {
         accountId: () => dummyKeypair.publicKey(),
@@ -189,7 +202,71 @@ export class StellarService implements OnModuleInit {
         nativeToScVal(courseId, { type: 'string' }),
       ]);
       return Boolean(result);
-    } catch { return false; }
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Read a course's capacity configuration from the contract (issue #637).
+   *
+   * Calls the contract's `get_course` read method and derives:
+   *  - `capacity`        — `Course.max_capacity` (null = unlimited on-chain)
+   *  - `capacityMode`    — the contract's `CapacityMode` enum
+   *                        ('Lifetime' | 'Concurrent')
+   *  - `seatsRemaining`  — capacity minus the counter the mode caps
+   *                        (total_enrollments for Lifetime, active_enrollments
+   *                        for Concurrent), clamped at 0
+   *
+   * Returns null when the course is not registered on-chain (get_course
+   * yields None) or the simulation fails — callers must not cache nulls
+   * produced by a failure.
+   */
+  async getCourseCapacityOnChain(courseId: string): Promise<{
+    capacity: number | null;
+    capacityMode: 'Lifetime' | 'Concurrent';
+    seatsRemaining: number | null;
+    totalEnrollments: number;
+    activeEnrollments: number;
+  } | null> {
+    const result = await this.simulateCall('get_course', [
+      nativeToScVal(courseId, { type: 'string' }),
+    ]);
+    if (!result) return null;
+
+    // scValToNative maps ScMap to a plain object; guard for a Map just in case.
+    const course: Record<string, any> = result instanceof Map ? Object.fromEntries(result) : result;
+
+    const capacityMode = this.normalizeCapacityMode(course.capacity_mode);
+    const rawCapacity = course.max_capacity;
+    const capacity = rawCapacity === null || rawCapacity === undefined ? null : Number(rawCapacity);
+
+    const totalEnrollments = Number(course.total_enrollments ?? 0);
+    const activeEnrollments = Number(course.active_enrollments ?? 0);
+    const used = capacityMode === 'Concurrent' ? activeEnrollments : totalEnrollments;
+
+    return {
+      capacity,
+      capacityMode,
+      // The contract never goes below zero, but a stale read must not either.
+      seatsRemaining: capacity === null ? null : Math.max(0, capacity - used),
+      totalEnrollments,
+      activeEnrollments,
+    };
+  }
+
+  /**
+   * Normalize the contract's `CapacityMode` unit enum. Soroban encodes
+   * fieldless enums as a single-element symbol vector (['Lifetime']); accept
+   * a bare symbol/string too so a future encoding change cannot break reads.
+   */
+  private normalizeCapacityMode(value: any): 'Lifetime' | 'Concurrent' {
+    const raw = Array.isArray(value) ? value[0] : value;
+    if (typeof raw === 'string' && raw.toLowerCase() === 'concurrent') {
+      return 'Concurrent';
+    }
+    // Unknown/missing value → the contract's documented default.
+    return 'Lifetime';
   }
 
   /** Verify a certificate on-chain */
@@ -235,7 +312,7 @@ export class StellarService implements OnModuleInit {
         this.logger.warn(`Transaction ${txHash} not found on-chain`);
         return null;
       }
-      
+
       // Any other error is treated as an RPC/network failure (throw 503)
       this.logger.error(`getTransactionStatus(${txHash}) RPC error: ${error.message}`);
       throw error;
@@ -244,14 +321,14 @@ export class StellarService implements OnModuleInit {
 
   /**
    * Comprehensive enrollment transaction verification (issue #403).
-   * 
+   *
    * Validates:
    *  1. Transaction succeeded on-chain
    *  2. Called the enroll method on Hamplard contract
    *  3. Student address matches the caller
    *  4. Course ID matches
    *  5. Amount paid >= course price
-   * 
+   *
    * Returns the verified on-chain data (student address, course ID, amount paid).
    * Throws BadRequestException if validation fails.
    */
@@ -306,10 +383,10 @@ export class StellarService implements OnModuleInit {
               // Extract contract ID from event
               const contractIdTopic = eventData.topics?.[0];
               const methodTopic = eventData.topics?.[1];
-              
+
               if (contractIdTopic) {
                 const contractIdFromEvent = scValToNative(contractIdTopic);
-                
+
                 // Verify contract ID matches
                 if (contractIdFromEvent !== expectedContractId) {
                   this.logger.warn(
@@ -333,7 +410,7 @@ export class StellarService implements OnModuleInit {
                 if (parsed.student !== expectedStudentAddress) {
                   this.logger.warn(
                     `Transaction student (${parsed.student}) ` +
-                    `does not match caller (${expectedStudentAddress})`,
+                      `does not match caller (${expectedStudentAddress})`,
                   );
                   throw new Error('Student address mismatch: enrollment is for a different wallet');
                 }
@@ -342,22 +419,22 @@ export class StellarService implements OnModuleInit {
                 if (parsed.courseId !== expectedCourseId) {
                   this.logger.warn(
                     `Transaction course (${parsed.courseId}) ` +
-                    `does not match expected (${expectedCourseId})`,
+                      `does not match expected (${expectedCourseId})`,
                   );
                   throw new Error('Course ID mismatch: transaction is for a different course');
                 }
 
                 const amountFromTx = Number(parsed.amount || '0');
-                
+
                 // Verify amount >= minimum (course price)
                 if (amountFromTx < expectedMinAmount) {
                   this.logger.warn(
                     `Transaction amount (${amountFromTx}) ` +
-                    `is less than course price (${expectedMinAmount})`,
+                      `is less than course price (${expectedMinAmount})`,
                   );
                   throw new Error(
                     `Insufficient payment: transaction amount (${amountFromTx}) ` +
-                    `is less than course price (${expectedMinAmount})`,
+                      `is less than course price (${expectedMinAmount})`,
                   );
                 }
 
@@ -383,7 +460,7 @@ export class StellarService implements OnModuleInit {
 
       this.logger.log(
         `Enrollment transaction verified: student=${verifiedData.studentAddress} ` +
-        `course=${verifiedData.courseId} amount=${verifiedData.amountPaid}`,
+          `course=${verifiedData.courseId} amount=${verifiedData.amountPaid}`,
       );
 
       return {
@@ -421,12 +498,14 @@ export class StellarService implements OnModuleInit {
       const scale = 10n ** BigInt(decimals);
       const roundedWhole = rounded / scale;
       const roundedFraction = (rounded % scale).toString().padStart(decimals, '0');
-      const formatted = decimals === 0 ? roundedWhole.toString() : `${roundedWhole}.${roundedFraction}`;
+      const formatted =
+        decimals === 0 ? roundedWhole.toString() : `${roundedWhole}.${roundedFraction}`;
       return negative && value !== 0n ? `-${formatted}` : formatted;
     }
 
     const whole = absolute / 10_000_000n;
-    const fraction = (absolute % 10_000_000n).toString().padStart(7, '0') + '0'.repeat(decimals - 7);
+    const fraction =
+      (absolute % 10_000_000n).toString().padStart(7, '0') + '0'.repeat(decimals - 7);
     const formatted = `${whole}.${fraction}`;
     return negative && value !== 0n ? `-${formatted}` : formatted;
   }

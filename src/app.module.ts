@@ -56,6 +56,8 @@ import { QuestionsModule } from './modules/lessons/questions.module';
 import { CouponsModule }      from './modules/coupons/coupons.module';
 import { BundlesModule }      from './modules/bundles/bundles.module';
 import { DisputesModule }     from './modules/disputes/disputes.module';
+import { WaitlistsModule }    from './modules/waitlists/waitlists.module';
+import { CoInstructorsModule } from './modules/co-instructors/co-instructors.module';
 import { FeatureFlagsModule } from './modules/feature-flags/feature-flags.module';
 import { CronMonitorModule }  from './modules/cron-monitor/cron-monitor.module';
 
@@ -117,6 +119,8 @@ import { CronMonitorModule }  from './modules/cron-monitor/cron-monitor.module';
     CouponsModule,
     BundlesModule,
     DisputesModule,
+    WaitlistsModule,
+    CoInstructorsModule,
     FeatureFlagsModule,
     CronMonitorModule,
   ],

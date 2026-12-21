@@ -15,7 +15,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { CoursesService } from '../courses/courses.service';
 import { CronMonitorService } from '../cron-monitor/cron-monitor.service';
 import { PathCertificatesService } from '../certificates/path-certificates.service';
-import { NotificationType } from '@prisma/client';
+import { NotificationType, DisputeStatus } from '@prisma/client';
 import { Address, scValToNative, xdr } from '@stellar/stellar-sdk';
 
 /** Fixed primary key for the singleton poller checkpoint row. */
@@ -182,7 +182,7 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
 
   async pollEvents() {
     this.pollExecutionCount++;
-    const shouldRecordInMonitor = this.cronMonitor && (this.pollExecutionCount % 60 === 1);
+    const shouldRecordInMonitor = this.cronMonitor && this.pollExecutionCount % 60 === 1;
     if (shouldRecordInMonitor && this.cronMonitor) {
       return this.cronMonitor.run('stellar-event-poller-sample', () => this.executePoll());
     }
@@ -208,8 +208,14 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
 
       // RPC rejects a start ledger beyond its current tip. A cursor already
       // identifies an event within the retained range, so it needs no check.
-      if (!this.lastProcessedCursor && latestLedger !== null && this.lastProcessedLedger > latestLedger) {
-        this.logger.warn(`Checkpoint ledger ${this.lastProcessedLedger} is ahead of latest ${latestLedger}`);
+      if (
+        !this.lastProcessedCursor &&
+        latestLedger !== null &&
+        this.lastProcessedLedger > latestLedger
+      ) {
+        this.logger.warn(
+          `Checkpoint ledger ${this.lastProcessedLedger} is ahead of latest ${latestLedger}`,
+        );
         return;
       }
 
@@ -223,17 +229,19 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
           );
         } catch (error) {
           const errorMessage = error?.message ?? String(error);
-          
+
           // Issue #228: Detect "start ledger out of range" error
-          if (errorMessage.includes('start ledger out of range') || 
-              errorMessage.includes('startLedger') ||
-              errorMessage.includes('too old')) {
+          if (
+            errorMessage.includes('start ledger out of range') ||
+            errorMessage.includes('startLedger') ||
+            errorMessage.includes('too old')
+          ) {
             this.logger.error(
               `Event poller hit "start ledger out of range" error at ledger ${this.lastProcessedLedger}. ` +
-              `This means the RPC retention window no longer includes that ledger. ` +
-              `Jumping to the oldest available ledger (near the current tip).`,
+                `This means the RPC retention window no longer includes that ledger. ` +
+                `Jumping to the oldest available ledger (near the current tip).`,
             );
-            
+
             // Jump to a safe ledger near the current chain tip
             if (latestLedger !== null) {
               this.lastProcessedLedger = Math.max(1, latestLedger - COLD_START_LOOKBACK);
@@ -241,23 +249,25 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
               this.lastProcessedLedger = 1;
             }
             this.lastProcessedCursor = null;
-            
+
             // Persist the recovery
             await this.persistCheckpoint();
             return; // Retry on the next poll tick
           }
-          
+
           throw error;
         }
 
         const events = page.events ?? [];
-        
+
         // Issue #228: When a poll returns no events, advance the checkpoint to
         // the latest ledger returned by RPC so we don't get stuck.
         if (events.length === 0 && page.latestLedger) {
           this.lastProcessedLedger = Math.max(this.lastProcessedLedger, page.latestLedger + 1);
           this.lastProcessedCursor = null;
-          this.logger.debug(`Empty poll; advanced checkpoint to ledger ${this.lastProcessedLedger}`);
+          this.logger.debug(
+            `Empty poll; advanced checkpoint to ledger ${this.lastProcessedLedger}`,
+          );
           break;
         }
 
@@ -401,7 +411,11 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
    */
   private async processEvent(event: any): Promise<boolean> {
     const eventName = this.extractEventName(event);
-    const payload   = this.extractPayload(event);
+    const payload = this.buildEventPayload(
+      eventName,
+      this.extractPayload(event),
+      this.extractTopics(event),
+    );
 
     const chainEventId = await this.saveRawEvent(eventName, event, payload);
     if (chainEventId === null) {
@@ -413,23 +427,72 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
     return true;
   }
 
-  private async runEventHandler(
-    id: string,
-    eventName: string,
-    payload: any,
-    attemptCount: number,
-  ) {
+  private async runEventHandler(id: string, eventName: string, payload: any, attemptCount: number) {
     try {
       switch (eventName) {
-        case 'course_registered':    await this.handleCourseRegistered(payload); break;
-        case 'course_approved':      await this.handleCourseApproved(payload); break;
-        case 'course_paused':        await this.handleCoursePaused(payload); break;
-        case 'course_archived':      await this.handleCourseArchived(payload); break;
-        case 'student_enrolled':     await this.handleStudentEnrolled(payload); break;
-        case 'course_completed':     await this.handleCourseCompleted(payload); break;
-        case 'certificate_issued':   await this.handleCertificateIssued(payload); break;
-        case 'certificate_revoked':  await this.handleCertificateRevoked(payload); break;
-        default: this.logger.warn(`Unknown event: ${eventName}`);
+        case 'course_registered':
+          await this.handleCourseRegistered(payload);
+          break;
+        case 'course_approved':
+          await this.handleCourseApproved(payload);
+          break;
+        case 'course_paused':
+          await this.handleCoursePaused(payload);
+          break;
+        case 'course_archived':
+          await this.handleCourseArchived(payload);
+          break;
+        case 'student_enrolled':
+          await this.handleStudentEnrolled(payload);
+          break;
+        case 'course_completed':
+          await this.handleCourseCompleted(payload);
+          break;
+        case 'certificate_issued':
+          await this.handleCertificateIssued(payload);
+          break;
+        case 'certificate_revoked':
+          await this.handleCertificateRevoked(payload);
+          break;
+        // #634 — on-chain arbitration
+        case 'dispute_escalated':
+          await this.handleDisputeEscalated(payload);
+          break;
+        case 'arbitration_resolved':
+          await this.handleArbitrationResolved(payload);
+          break;
+        // #635 — course waitlists
+        case 'waitlist_joined':
+          await this.handleWaitlistJoined(payload);
+          break;
+        case 'waitlist_left':
+          await this.handleWaitlistLeft(payload);
+          break;
+        case 'waitlist_ready':
+          await this.handleWaitlistReady(payload);
+          break;
+        // #636 — co-instructor invitations
+        case 'co_instructors_proposed':
+          await this.handleCoInstructorsProposed(payload);
+          break;
+        case 'co_instructor_accepted':
+          await this.handleCoInstructorAccepted(payload);
+          break;
+        // #637 — capacity-affecting events refresh the cached read
+        case 'course_updated':
+          await this.handleCourseUpdated(payload);
+          break;
+        case 'refund_processed':
+          await this.handleCapacityInvalidation(payload);
+          break;
+        case 'enrollment_expired':
+          await this.handleCapacityInvalidation(payload);
+          break;
+        case 'batch_enrolled':
+          await this.handleBatchEnrolled(payload);
+          break;
+        default:
+          this.logger.warn(`Unknown event: ${eventName}`);
       }
       await this.markEventProcessed(id, true, null);
     } catch (error) {
@@ -452,12 +515,7 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
       });
 
       for (const event of events) {
-        await this.runEventHandler(
-          event.id,
-          event.eventName,
-          event.payload,
-          event.attemptCount,
-        );
+        await this.runEventHandler(event.id, event.eventName, event.payload, event.attemptCount);
       }
     } catch (error) {
       this.logger.error(
@@ -470,9 +528,7 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
   async findDeadLetterEvents(page = 1, limit = 20) {
     const parsedPage = Number(page);
     const parsedLimit = Number(limit);
-    const safePage = Number.isFinite(parsedPage)
-      ? Math.max(1, Math.floor(parsedPage))
-      : 1;
+    const safePage = Number.isFinite(parsedPage) ? Math.max(1, Math.floor(parsedPage)) : 1;
     const safeLimit = Number.isFinite(parsedLimit)
       ? Math.min(100, Math.max(1, Math.floor(parsedLimit)))
       : 20;
@@ -574,15 +630,30 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
       this.logger.debug(
         `Enrollment ${enrollment.id} already registered via API; skipping stat update`,
       );
-      return;
+    } else {
+      // No backend record yet — POST /enrollments creates it and updates the
+      // stats when it lands, so incrementing here would double count.
+      this.logger.warn(
+        `On-chain enrollment ${studentAddress} → ${courseId} has no backend record yet; ` +
+          'awaiting API registration',
+      );
     }
 
-    // No backend record yet — POST /enrollments creates it and updates the
-    // stats when it lands, so incrementing here would double count.
-    this.logger.warn(
-      `On-chain enrollment ${studentAddress} → ${courseId} has no backend record yet; ` +
-        'awaiting API registration',
-    );
+    // #635 — an enrollment retires any waitlist entry for this pair (the
+    // contract drops enrolled students from its own list silently).
+    if (student) {
+      await this.prisma.waitlistEntry.updateMany({
+        where: {
+          courseId: String(courseId),
+          studentId: student.id,
+          status: { in: ['WAITING', 'READY'] },
+        },
+        data: { status: 'ENROLLED' },
+      });
+    }
+
+    // #637 — this enrollment consumed a seat; refresh the cached capacity.
+    await this.courses.invalidateCourseCapacity(String(courseId));
   }
 
   private async handleCourseCompleted(payload: any) {
@@ -648,13 +719,460 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
   }
 
   // ----------------------------------------------------------
+  // #634 — ARBITRATION (dispute_escalated / arbitration_resolved)
+  // ----------------------------------------------------------
+
+  /**
+   * dispute_escalated — topics: (name, course_id, case_id),
+   * data: (caller, course_id, fee_paid).
+   *
+   * Creates the Dispute with the contract's case id and links it to the
+   * caller's enrollment when one exists. Upsert on the unique onChainCaseId
+   * makes replay a no-op.
+   */
+  private async handleDisputeEscalated(payload: any) {
+    const { caseId, courseId, caller, feePaid } = payload ?? {};
+    if (!caseId || !courseId || !caller) {
+      // Malformed payload — fail into the retry/dead-letter pipeline with
+      // enough context to investigate rather than silently dropping the case.
+      throw new Error(
+        `dispute_escalated missing required fields (caseId=${caseId ?? 'null'}, ` +
+          `courseId=${courseId ?? 'null'}, caller=${caller ?? 'null'})`,
+      );
+    }
+
+    const filedBy = await this.prisma.user.findUnique({
+      where: { stellarAddress: String(caller) },
+      select: { id: true },
+    });
+    if (!filedBy) {
+      throw new Error(
+        `dispute_escalated: no backend user for on-chain address ${caller} ` + `(case ${caseId})`,
+      );
+    }
+
+    // Contract key is (caller, course_id); link the enrollment when the
+    // escalator is an enrolled student of that course.
+    const enrollment = await this.prisma.enrollment.findUnique({
+      where: {
+        studentId_courseId: { studentId: filedBy.id, courseId: String(courseId) },
+      },
+      select: { id: true },
+    });
+
+    const created = await this.prisma.dispute.upsert({
+      where: { onChainCaseId: String(caseId) },
+      create: {
+        filedById: filedBy.id,
+        referenceType: enrollment ? 'ENROLLMENT' : 'PAYMENT',
+        referenceId: enrollment?.id ?? String(caseId),
+        subject: `On-chain arbitration case ${caseId}`,
+        description:
+          `Escalated to arbitration on-chain for course ${courseId}. ` +
+          `Arbitration fee: ${feePaid ?? 'unknown'}.`,
+        status: 'OPEN',
+        onChainCaseId: String(caseId),
+        onChainCourseId: String(courseId),
+        onChainCaller: String(caller),
+      },
+      update: {}, // replayed escalation — the first record wins
+    });
+
+    this.logger.log(
+      `Arbitration case ${caseId} indexed (dispute ${created.id}, ` +
+        `enrollment ${enrollment?.id ?? 'none'})`,
+    );
+  }
+
+  /**
+   * arbitration_resolved — data: (caller, course_id, for_student, admin).
+   * The event carries no case id, so the dispute is located through the
+   * contract's (caller, course_id) case key stored at escalation time.
+   *
+   * A missing escalation (not yet indexed) throws, which routes the event
+   * through the existing backoff retry / dead-letter pipeline instead of
+   * dropping the resolution. Terminal-status disputes are left untouched so
+   * redelivery is a no-op.
+   */
+  private async handleArbitrationResolved(payload: any) {
+    const { caller, courseId, forStudent, admin } = payload ?? {};
+    if (!caller || !courseId) {
+      throw new Error(
+        `arbitration_resolved missing required fields (caller=${caller ?? 'null'}, ` +
+          `courseId=${courseId ?? 'null'})`,
+      );
+    }
+
+    const dispute = await this.prisma.dispute.findFirst({
+      where: { onChainCourseId: String(courseId), onChainCaller: String(caller) },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!dispute) {
+      // Out-of-order delivery: the escalation has not been indexed yet.
+      throw new Error(
+        `arbitration_resolved: no indexed dispute for caller ${caller} on ` +
+          `course ${courseId}; deferring until the escalation event is processed`,
+      );
+    }
+
+    const resolvable: DisputeStatus[] = [DisputeStatus.OPEN, DisputeStatus.UNDER_REVIEW];
+    if (!resolvable.includes(dispute.status)) {
+      this.logger.log(
+        `Dispute ${dispute.id} already ${dispute.status}; ignoring replayed ` +
+          `arbitration_resolved for ${caller}/${courseId}`,
+      );
+      return;
+    }
+
+    // The contract's outcome: resolved for the student (fee refunded) or for
+    // the instructor (fee paid out). Record it in adminNotes alongside the
+    // terminal status.
+    const resolvedForStudent = forStudent === true || forStudent === 'true';
+    const outcome = resolvedForStudent ? 'student' : 'instructor';
+
+    let resolvedById: string | null = null;
+    if (admin) {
+      const adminUser = await this.prisma.user.findUnique({
+        where: { stellarAddress: String(admin) },
+        select: { id: true },
+      });
+      resolvedById = adminUser?.id ?? null;
+    }
+
+    await this.prisma.dispute.updateMany({
+      where: { id: dispute.id, status: { in: resolvable } },
+      data: {
+        status: resolvedForStudent ? DisputeStatus.RESOLVED : DisputeStatus.REJECTED,
+        resolvedAt: new Date(),
+        resolvedById,
+        adminNotes: `Resolved on-chain for the ${outcome} ` + `(case ${dispute.onChainCaseId}).`,
+      },
+    });
+
+    this.logger.log(`Arbitration case ${dispute.onChainCaseId} resolved for ${outcome}`);
+  }
+
+  // ----------------------------------------------------------
+  // #635 — WAITLISTS (waitlist_joined / waitlist_left / waitlist_ready)
+  // ----------------------------------------------------------
+
+  /** Resolve a stellar address to a backend user, or throw for retry. */
+  private async requireUserByAddress(address: string, context: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { stellarAddress: String(address) },
+      select: { id: true },
+    });
+    if (!user) {
+      throw new Error(`${context}: no backend user for on-chain address ${address}`);
+    }
+    return user;
+  }
+
+  /** waitlist_joined — data: (student, course_id). FIFO: a rejoin resets the
+   *  enqueue time so the student moves to the back, like the contract's
+   *  Vec push_back. Upsert on (courseId, studentId) makes replay a no-op. */
+  private async handleWaitlistJoined(payload: any) {
+    const { student, courseId } = payload ?? {};
+    if (!student || !courseId) {
+      throw new Error(
+        `waitlist_joined missing required fields (student=${student ?? 'null'}, ` +
+          `courseId=${courseId ?? 'null'})`,
+      );
+    }
+    const user = await this.requireUserByAddress(String(student), 'waitlist_joined');
+
+    await this.prisma.waitlistEntry.upsert({
+      where: { courseId_studentId: { courseId: String(courseId), studentId: user.id } },
+      create: {
+        courseId: String(courseId),
+        studentId: user.id,
+        status: 'WAITING',
+        enqueuedAt: new Date(),
+      },
+      update: { status: 'WAITING', enqueuedAt: new Date(), readyAt: null },
+    });
+  }
+
+  /** waitlist_left — data: (student, course_id). Guarded update: replaying
+   *  the event changes nothing (count 0), so ordering glitches are safe. */
+  private async handleWaitlistLeft(payload: any) {
+    const { student, courseId } = payload ?? {};
+    if (!student || !courseId) {
+      throw new Error(
+        `waitlist_left missing required fields (student=${student ?? 'null'}, ` +
+          `courseId=${courseId ?? 'null'})`,
+      );
+    }
+    const user = await this.prisma.user.findUnique({
+      where: { stellarAddress: String(student) },
+      select: { id: true },
+    });
+    if (!user) return; // address never joined through the backend — nothing to remove
+
+    await this.prisma.waitlistEntry.updateMany({
+      where: {
+        courseId: String(courseId),
+        studentId: user.id,
+        status: { in: ['WAITING', 'READY'] },
+      },
+      data: { status: 'LEFT' },
+    });
+  }
+
+  /**
+   * waitlist_ready — data: (student, course_id). A seat became available;
+   * this is NOT an enrollment. Only the WAITING → READY transition notifies,
+   * so a replayed event can never double-notify, and only the promoted
+   * student is contacted.
+   */
+  private async handleWaitlistReady(payload: any) {
+    const { student, courseId } = payload ?? {};
+    if (!student || !courseId) {
+      throw new Error(
+        `waitlist_ready missing required fields (student=${student ?? 'null'}, ` +
+          `courseId=${courseId ?? 'null'})`,
+      );
+    }
+
+    const user = await this.prisma.user.findUnique({
+      where: { stellarAddress: String(student) },
+      select: { id: true },
+    });
+    if (!user) {
+      // No backend row can exist without a user (FK), so nothing to notify.
+      this.logger.warn(`waitlist_ready: no backend user for ${student} on course ${courseId}`);
+      return;
+    }
+
+    const transitioned = await this.prisma.waitlistEntry.updateMany({
+      where: {
+        courseId: String(courseId),
+        studentId: user.id,
+        status: 'WAITING',
+      },
+      data: { status: 'READY', readyAt: new Date() },
+    });
+    if (transitioned.count === 0) {
+      this.logger.debug(
+        `waitlist_ready for ${student}/${courseId} already applied; skipping notification`,
+      );
+      return;
+    }
+
+    const course = await this.prisma.course.findUnique({
+      where: { id: String(courseId) },
+      select: { title: true },
+    });
+    const title = course?.title ?? 'a course you are waitlisted for';
+
+    await this.notifications.notifyUser(
+      user.id,
+      NotificationType.WAITLIST_READY,
+      `A seat opened in "${title}"!`,
+      `A seat just opened in "${title}" and you are next on the waitlist. ` +
+        `Enroll now to claim it — your spot is not held automatically.`,
+      { courseId: String(courseId), status: 'READY' },
+    );
+  }
+
+  // ----------------------------------------------------------
+  // #636 — CO-INSTRUCTORS (co_instructors_proposed / co_instructor_accepted)
+  // ----------------------------------------------------------
+
+  /**
+   * co_instructors_proposed — data: (course_id, [{address, share_bps}...], ledger_seq).
+   *
+   * Mirrors `set_co_instructors`: the proposal replaces the entire pending
+   * list, drops addresses absent from the new list (REVOKED) and re-pends
+   * previously accepted co-instructors (the contract clears the accepted
+   * list until each address re-accepts). Invitees are notified once, on the
+   * transition into PENDING.
+   */
+  private async handleCoInstructorsProposed(payload: any) {
+    const { courseId, coInstructors } = payload ?? {};
+    if (!courseId || !Array.isArray(coInstructors)) {
+      throw new Error(
+        `co_instructors_proposed missing required fields (courseId=${courseId ?? 'null'})`,
+      );
+    }
+
+    const course = await this.prisma.course.findUnique({
+      where: { id: String(courseId) },
+      select: { id: true, title: true, instructorAddress: true },
+    });
+    if (!course) {
+      throw new Error(`co_instructors_proposed: course ${courseId} not indexed yet`);
+    }
+
+    const invited: Array<{ address: string; shareBps: number }> = [];
+    for (const entry of coInstructors) {
+      const address = entry?.address;
+      const shareBps = Number(entry?.share_bps);
+      if (!address || !Number.isFinite(shareBps)) {
+        throw new Error(
+          `co_instructors_proposed: malformed co-instructor entry for course ${courseId}`,
+        );
+      }
+      invited.push({ address: String(address), shareBps });
+    }
+    const addresses = invited.map((i) => i.address);
+
+    // Everything not in the new proposal is revoked (contract replaces the list).
+    await this.prisma.coInstructorInvitation.updateMany({
+      where: {
+        courseId: course.id,
+        inviteeAddress: { notIn: addresses },
+        status: { not: 'REVOKED' },
+      },
+      data: { status: 'REVOKED' },
+    });
+
+    for (const { address, shareBps } of invited) {
+      const existing = await this.prisma.coInstructorInvitation.findUnique({
+        where: {
+          courseId_inviteeAddress: { courseId: course.id, inviteeAddress: address },
+        },
+        select: { id: true, status: true },
+      });
+
+      if (!existing) {
+        await this.prisma.coInstructorInvitation.create({
+          data: {
+            courseId: course.id,
+            inviteeAddress: address,
+            invitedByAddress: course.instructorAddress,
+            shareBps,
+            status: 'PENDING',
+          },
+        });
+        await this.notifyCoInstructorInvitee(address, course);
+      } else if (existing.status !== 'PENDING') {
+        // Re-proposal after REVOKED/ACCEPTED — a fresh invitation worth notifying.
+        await this.prisma.coInstructorInvitation.update({
+          where: { id: existing.id },
+          data: { status: 'PENDING', shareBps, acceptedAt: null },
+        });
+        await this.notifyCoInstructorInvitee(address, course);
+      } else {
+        // Same pending invitation replayed — refresh the share only, no notify.
+        await this.prisma.coInstructorInvitation.update({
+          where: { id: existing.id },
+          data: { shareBps },
+        });
+      }
+    }
+  }
+
+  /** Notify the invitee when a mapped backend user exists for the address. */
+  private async notifyCoInstructorInvitee(
+    address: string,
+    course: { id: string; title: string; instructorAddress: string },
+  ) {
+    const invitee = await this.prisma.user.findUnique({
+      where: { stellarAddress: address },
+      select: { id: true },
+    });
+    if (!invitee) {
+      // Not every contract address maps to a backend user — skip quietly.
+      this.logger.log(
+        `Co-instructor invitation for ${address} on ${course.id}: address has ` +
+          'no backend user; skipping notification',
+      );
+      return;
+    }
+
+    await this.notifications.notifyUser(
+      invitee.id,
+      NotificationType.CO_INSTRUCTOR_INVITED,
+      `You are invited to co-teach "${course.title}"`,
+      `The instructor of "${course.title}" proposed you as a co-instructor. ` +
+        'Accept the invitation on-chain to start receiving your revenue share.',
+      { courseId: course.id, inviterAddress: course.instructorAddress },
+    );
+  }
+
+  /**
+   * co_instructor_accepted — data: (co_instructor, course_id, share_bps, ledger_seq).
+   * Guarded transition so redelivery is a no-op; an acceptance without a
+   * prior proposal row is created directly (contract state is authoritative).
+   */
+  private async handleCoInstructorAccepted(payload: any) {
+    const { invitee, courseId, shareBps } = payload ?? {};
+    if (!invitee || !courseId) {
+      throw new Error(
+        `co_instructor_accepted missing required fields (invitee=${invitee ?? 'null'}, ` +
+          `courseId=${courseId ?? 'null'})`,
+      );
+    }
+
+    const existing = await this.prisma.coInstructorInvitation.findUnique({
+      where: {
+        courseId_inviteeAddress: {
+          courseId: String(courseId),
+          inviteeAddress: String(invitee),
+        },
+      },
+      select: { id: true, status: true, shareBps: true },
+    });
+
+    if (!existing) {
+      await this.prisma.coInstructorInvitation.create({
+        data: {
+          courseId: String(courseId),
+          inviteeAddress: String(invitee),
+          shareBps: Number(shareBps ?? 0),
+          status: 'ACCEPTED',
+          acceptedAt: new Date(),
+        },
+      });
+      return;
+    }
+    if (existing.status === 'ACCEPTED') return; // replayed acceptance
+
+    await this.prisma.coInstructorInvitation.update({
+      where: { id: existing.id },
+      data: {
+        status: 'ACCEPTED',
+        shareBps: Number(shareBps ?? existing.shareBps ?? 0),
+        acceptedAt: new Date(),
+      },
+    });
+  }
+
+  // ----------------------------------------------------------
+  // #637 — CAPACITY CACHE REFRESH
+  // ----------------------------------------------------------
+
+  /** course_updated carries the new max_capacity (old, new in slots 5/6). */
+  private async handleCourseUpdated(payload: any) {
+    const courseId = payload?.courseId;
+    if (!courseId) return;
+    await this.courses.invalidateCourseCapacity(String(courseId));
+  }
+
+  /** Refunds and enrollment expiries free a seat (contract re-checks capacity). */
+  private async handleCapacityInvalidation(payload: any) {
+    const courseId = payload?.courseId;
+    if (!courseId) return;
+    await this.courses.invalidateCourseCapacity(String(courseId));
+  }
+
+  /** batch_enrolled carries a course id array. */
+  private async handleBatchEnrolled(payload: any) {
+    const courseIds = Array.isArray(payload?.courseIds) ? payload.courseIds : [];
+    await Promise.all(
+      courseIds.map((id: any) => this.courses.invalidateCourseCapacity(String(id))),
+    );
+  }
+
+  // ----------------------------------------------------------
   // HELPERS
   // ----------------------------------------------------------
 
   private extractEventName(event: any): string {
     try {
       const topic = this.decodeScVal(event.topic?.[0]);
-      return typeof topic === 'string' ? topic : topic?.toString?.() ?? 'unknown';
+      return typeof topic === 'string' ? topic : (topic?.toString?.() ?? 'unknown');
     } catch {
       return 'unknown';
     }
@@ -665,6 +1183,99 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
       return event.value == null ? null : this.normalizePayload(this.decodeScVal(event.value));
     } catch {
       return null;
+    }
+  }
+
+  /**
+   * Decode every event topic. The contract's canonical schema keeps the
+   * event name in topic[0] and resource ids in topic[1+] (e.g. the
+   * arbitration case id lives only in topic[2] of dispute_escalated).
+   */
+  private extractTopics(event: any): any[] {
+    const topics = event?.topic;
+    if (!Array.isArray(topics)) return [];
+    return topics.map((topic: any) => {
+      try {
+        return this.normalizePayload(this.decodeScVal(topic));
+      } catch {
+        return null;
+      }
+    });
+  }
+
+  /**
+   * Merge the data tuple with the topic-carried ids into the persisted payload
+   * shape each handler consumes. Events outside this map keep their raw data
+   * tuple exactly as before, so existing handlers are unaffected.
+   *
+   * Shapes mirror the contract's actual publish() calls (Hamplard--contracts
+   * contracts/hamplard/src/lib.rs) — see docs/event-conventions.md there.
+   */
+  private buildEventPayload(eventName: string, data: any, topics: any[]): any {
+    const tuple = Array.isArray(data) ? data : [];
+    switch (eventName) {
+      // topics: (name, course_id, case_id); data: (caller, course_id, fee)
+      case 'dispute_escalated':
+        return {
+          caseId: topics[2] ?? null,
+          courseId: tuple[1] ?? topics[1] ?? null,
+          caller: tuple[0] ?? null,
+          feePaid: tuple[2] ?? null,
+        };
+      // data: (caller, course_id, for_student, admin)
+      case 'arbitration_resolved':
+        return {
+          caller: tuple[0] ?? null,
+          courseId: tuple[1] ?? topics[1] ?? null,
+          forStudent: tuple[2] ?? null,
+          admin: tuple[3] ?? null,
+        };
+      // data: (student, course_id)
+      case 'waitlist_joined':
+      case 'waitlist_left':
+      case 'waitlist_ready':
+        return { student: tuple[0] ?? null, courseId: tuple[1] ?? topics[1] ?? null };
+      // data: (course_id, [{address, share_bps}...], ledger_seq)
+      case 'co_instructors_proposed':
+        return {
+          courseId: tuple[0] ?? topics[1] ?? null,
+          coInstructors: tuple[1] ?? [],
+          ledgerSeq: tuple[2] ?? null,
+        };
+      // data: (co_instructor, course_id, share_bps, ledger_seq)
+      case 'co_instructor_accepted':
+        return {
+          invitee: tuple[0] ?? null,
+          courseId: tuple[1] ?? topics[1] ?? null,
+          shareBps: tuple[2] ?? null,
+          ledgerSeq: tuple[3] ?? null,
+        };
+      // data: (course_id, version, caller, old_price, new_price, old_cap, new_cap)
+      case 'course_updated':
+        return {
+          courseId: tuple[0] ?? topics[1] ?? null,
+          version: tuple[1] ?? null,
+          caller: tuple[2] ?? null,
+          oldPrice: tuple[3] ?? null,
+          newPrice: tuple[4] ?? null,
+          oldMaxCapacity: tuple[5] ?? null,
+          newMaxCapacity: tuple[6] ?? null,
+        };
+      // data: (student, course_id, approved, admin, refund_amount, ...)
+      case 'refund_processed':
+        return { student: tuple[0] ?? null, courseId: tuple[1] ?? topics[1] ?? null };
+      // data: (student, course_id, expired_at_ledger)
+      case 'enrollment_expired':
+        return { student: tuple[0] ?? null, courseId: tuple[1] ?? topics[1] ?? null };
+      // data: (student, course_ids, total_paid, ledger_seq)
+      case 'batch_enrolled':
+        return {
+          student: tuple[0] ?? null,
+          courseIds: tuple[1] ?? [],
+          totalPaid: tuple[2] ?? null,
+        };
+      default:
+        return data;
     }
   }
 
@@ -698,14 +1309,16 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
    * Returns the created ChainEvent id, or null when the event was a duplicate
    * (unique constraint on eventId / txHash+eventIndex).
    */
-  private async saveRawEvent(
-    eventName: string,
-    event: any,
-    payload: any,
-  ): Promise<string | null> {
+  private async saveRawEvent(eventName: string, event: any, payload: any): Promise<string | null> {
     try {
-      const courseId = typeof payload === 'string' ? payload :
-        Array.isArray(payload) && typeof payload[0] === 'string' ? payload[0] : null;
+      const courseId =
+        typeof payload === 'string'
+          ? payload
+          : Array.isArray(payload) && typeof payload[0] === 'string'
+            ? payload[0]
+            : payload && typeof payload === 'object' && typeof payload.courseId === 'string'
+              ? payload.courseId
+              : null;
 
       const eventId = this.extractEventId(event);
       const txHash = event.txHash ?? '';
@@ -714,11 +1327,11 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
       const created = await this.prisma.chainEvent.create({
         data: {
           eventName,
-          ledger:   event.ledger ?? 0,
+          ledger: event.ledger ?? 0,
           txHash,
           eventId,
           eventIndex,
-          payload:  payload ?? {},
+          payload: payload ?? {},
           courseId: courseId || undefined,
         },
       });
@@ -752,9 +1365,7 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
         data: {
           processed,
           processedAt: processed ? new Date() : null,
-          handlerError: handlerError
-            ? handlerError.slice(0, MAX_HANDLER_ERROR_LENGTH)
-            : null,
+          handlerError: handlerError ? handlerError.slice(0, MAX_HANDLER_ERROR_LENGTH) : null,
           ...(processed && { retryAt: null }),
         },
       });
@@ -767,25 +1378,15 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async recordHandlerFailure(
-    id: string,
-    message: string,
-    attemptCount: number,
-  ) {
-    const delay = Math.min(
-      RETRY_BASE_DELAY_MS * 2 ** (attemptCount - 1),
-      RETRY_MAX_DELAY_MS,
-    );
+  private async recordHandlerFailure(id: string, message: string, attemptCount: number) {
+    const delay = Math.min(RETRY_BASE_DELAY_MS * 2 ** (attemptCount - 1), RETRY_MAX_DELAY_MS);
     await this.prisma.chainEvent.update({
       where: { id },
       data: {
         processed: false,
         processedAt: null,
         attemptCount,
-        retryAt:
-          attemptCount >= MAX_HANDLER_ATTEMPTS
-            ? null
-            : new Date(Date.now() + delay),
+        retryAt: attemptCount >= MAX_HANDLER_ATTEMPTS ? null : new Date(Date.now() + delay),
         handlerError: message.slice(0, MAX_HANDLER_ERROR_LENGTH),
       },
     });
