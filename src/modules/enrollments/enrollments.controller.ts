@@ -49,6 +49,12 @@ export class EnrollmentsController {
     return this.enrollmentsService.findByStudent(studentId, pagination.page, pagination.limit);
   }
 
+  @Get('continue')
+  @ApiOperation({ summary: 'Get recently active courses with next incomplete lesson (Issue #490)' })
+  getContinueLearning(@CurrentUser('id') studentId: string) {
+    return this.enrollmentsService.getContinueLearning(studentId);
+  }
+
   @Get('admin')
   @UseGuards(RolesGuard)
   @Roles(UserRole.ADMIN)

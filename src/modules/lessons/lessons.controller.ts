@@ -15,6 +15,8 @@ import { RecordLessonProgressDto } from './dto/record-lesson-progress.dto';
 import { UpdateModuleDto } from './dto/update-module.dto';
 import { UpdateLessonDto } from './dto/update-lesson.dto';
 import { ReorderCourseContentDto } from './dto/reorder-course-content.dto';
+import { CreateLessonNoteDto } from './dto/create-lesson-note.dto';
+import { UpdateLessonNoteDto } from './dto/update-lesson-note.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../../common/guards/roles.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -172,6 +174,94 @@ export class LessonsController {
     return this.lessonsService.updateWatchProgress(
       studentId, dto.enrollmentId, lessonId, dto.watchedSecs,
     );
+  }
+
+  // ----------------------------------------------------------
+  // LESSON BOOKMARKS (Issue #489)
+  // ----------------------------------------------------------
+
+  @Post(':lessonId/bookmarks')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.CREATED)
+  @ApiOperation({ summary: 'Bookmark a lesson' })
+  createBookmark(
+    @Param('lessonId') lessonId: string,
+    @CurrentUser('id') studentId: string,
+  ) {
+    return this.lessonsService.createBookmark(studentId, lessonId);
+  }
+
+  @Get('bookmarks/my')
+  @UseGuards(JwtAuthGuard)
+  @ApiOperation({ summary: 'Get all bookmarked lessons' })
+  getMyBookmarks(@CurrentUser('id') studentId: string) {
+    return this.lessonsService.getBookmarks(studentId);
+  }
+
+  @Delete(':lessonId/bookmarks')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Remove a lesson bookmark' })
+  deleteBookmark(
+    @Param('lessonId') lessonId: string,
+    @CurrentUser('id') studentId: string,
+  ) {
+    return this.lessonsService.deleteBookmark(studentId, lessonId);
+  }
+
+  // ----------------------------------------------------------
+  // LESSON NOTES (Issue #489)
+  // ----------------------------------------------------------
+
+  @Post(':lessonId/notes')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.CREATED)
+  @ApiOperation({ summary: 'Create a timestamped note on a lesson' })
+  createNote(
+    @Param('lessonId') lessonId: string,
+    @CurrentUser('id') studentId: string,
+    @Body() dto: CreateLessonNoteDto,
+  ) {
+    return this.lessonsService.createNote(studentId, lessonId, dto);
+  }
+
+  @Get(':lessonId/notes')
+  @ApiOperation({ summary: 'Get all notes for a lesson' })
+  getNotes(@Param('lessonId') lessonId: string, @CurrentUser('id') studentId?: string) {
+    if (!studentId) {
+      throw new Error('Authentication required');
+    }
+    return this.lessonsService.getNotes(studentId, lessonId);
+  }
+
+  @Get('notes/my')
+  @UseGuards(JwtAuthGuard)
+  @ApiOperation({ summary: 'Get all notes by the authenticated student' })
+  getMyNotes(@CurrentUser('id') studentId: string) {
+    return this.lessonsService.getNotesByStudent(studentId);
+  }
+
+  @Patch('notes/:noteId')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Update a note' })
+  updateNote(
+    @Param('noteId') noteId: string,
+    @CurrentUser('id') studentId: string,
+    @Body() dto: UpdateLessonNoteDto,
+  ) {
+    return this.lessonsService.updateNote(studentId, noteId, dto);
+  }
+
+  @Delete('notes/:noteId')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Delete a note' })
+  deleteNote(
+    @Param('noteId') noteId: string,
+    @CurrentUser('id') studentId: string,
+  ) {
+    return this.lessonsService.deleteNote(studentId, noteId);
   }
 
   // ----------------------------------------------------------

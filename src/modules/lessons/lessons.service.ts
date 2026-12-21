@@ -724,4 +724,136 @@ export class LessonsService {
     await this.certificatesService?.issueAutomatic(studentId, courseId);
     await this.pathCertificates?.issueForCompletedCourse(studentId, courseId);
   }
+
+  // ----------------------------------------------------------
+  // LESSON BOOKMARKS
+  // ----------------------------------------------------------
+
+  async createBookmark(studentId: string, lessonId: string) {
+    const lesson = await this.prisma.lesson.findUnique({ where: { id: lessonId } });
+    if (!lesson) {
+      throw new NotFoundException('Lesson not found');
+    }
+
+    const bookmark = await this.prisma.lessonBookmark.upsert({
+      where: { studentId_lessonId: { studentId, lessonId } },
+      create: { studentId, lessonId },
+      update: {}, // If exists, just return it
+    });
+
+    return bookmark;
+  }
+
+  async getBookmarks(studentId: string) {
+    return this.prisma.lessonBookmark.findMany({
+      where: { studentId },
+      include: {
+        lesson: {
+          select: {
+            id: true,
+            title: true,
+            moduleId: true,
+            module: { select: { id: true, title: true, courseId: true } },
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async deleteBookmark(studentId: string, lessonId: string) {
+    const bookmark = await this.prisma.lessonBookmark.findUnique({
+      where: { studentId_lessonId: { studentId, lessonId } },
+    });
+
+    if (!bookmark) {
+      throw new NotFoundException('Bookmark not found');
+    }
+
+    await this.prisma.lessonBookmark.delete({
+      where: { studentId_lessonId: { studentId, lessonId } },
+    });
+
+    return { message: 'Bookmark deleted' };
+  }
+
+  // ----------------------------------------------------------
+  // LESSON NOTES
+  // ----------------------------------------------------------
+
+  async createNote(studentId: string, lessonId: string, data: { timestamp: number; text: string }) {
+    const lesson = await this.prisma.lesson.findUnique({ where: { id: lessonId } });
+    if (!lesson) {
+      throw new NotFoundException('Lesson not found');
+    }
+
+    return this.prisma.lessonNote.create({
+      data: {
+        studentId,
+        lessonId,
+        timestamp: data.timestamp,
+        text: data.text,
+      },
+    });
+  }
+
+  async getNotes(studentId: string, lessonId: string) {
+    return this.prisma.lessonNote.findMany({
+      where: { studentId, lessonId },
+      orderBy: { timestamp: 'asc' },
+    });
+  }
+
+  async getNotesByStudent(studentId: string) {
+    return this.prisma.lessonNote.findMany({
+      where: { studentId },
+      include: {
+        lesson: {
+          select: {
+            id: true,
+            title: true,
+            moduleId: true,
+            module: { select: { id: true, title: true, courseId: true } },
+          },
+        },
+      },
+      orderBy: [{ lessonId: 'asc' }, { timestamp: 'asc' }],
+    });
+  }
+
+  async updateNote(studentId: string, noteId: string, data: { timestamp?: number; text?: string }) {
+    const note = await this.prisma.lessonNote.findUnique({ where: { id: noteId } });
+
+    if (!note) {
+      throw new NotFoundException('Note not found');
+    }
+
+    if (note.studentId !== studentId) {
+      throw new ForbiddenException('You cannot edit this note');
+    }
+
+    return this.prisma.lessonNote.update({
+      where: { id: noteId },
+      data: {
+        ...(data.timestamp !== undefined && { timestamp: data.timestamp }),
+        ...(data.text !== undefined && { text: data.text }),
+      },
+    });
+  }
+
+  async deleteNote(studentId: string, noteId: string) {
+    const note = await this.prisma.lessonNote.findUnique({ where: { id: noteId } });
+
+    if (!note) {
+      throw new NotFoundException('Note not found');
+    }
+
+    if (note.studentId !== studentId) {
+      throw new ForbiddenException('You cannot delete this note');
+    }
+
+    await this.prisma.lessonNote.delete({ where: { id: noteId } });
+    return { message: 'Note deleted' };
+  }
 }
+

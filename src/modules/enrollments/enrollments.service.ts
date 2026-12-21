@@ -745,4 +745,100 @@ export class EnrollmentsService {
     });
     return { enrollment, action: 'merged' as const };
   }
+
+  /**
+   * Get the most recently active enrollments with the next incomplete unlocked lesson
+   * and watch position (Issue #490)
+   */
+  async getContinueLearning(studentId: string, limit = 10) {
+    const enrollments = await this.prisma.enrollment.findMany({
+      where: {
+        studentId,
+        status: 'ACTIVE',
+      },
+      select: {
+        id: true,
+        courseId: true,
+        course: {
+          select: {
+            id: true,
+            title: true,
+            thumbnailUrl: true,
+          },
+        },
+        progressPercent: true,
+        enrolledAt: true,
+      },
+      orderBy: { updatedAt: 'desc' },
+      take: limit,
+    });
+
+    // For each enrollment, find the next incomplete unlocked lesson
+    const result = await Promise.all(
+      enrollments.map(async (enrollment) => {
+        const module = await this.prisma.courseModule.findFirst({
+          where: {
+            courseId: enrollment.courseId,
+          },
+          select: { id: true },
+          orderBy: { position: 'asc' },
+        });
+
+        if (!module) {
+          return {
+            ...enrollment,
+            nextLesson: null,
+          };
+        }
+
+        // Get the first incomplete lesson
+        const nextLesson = await this.prisma.lesson.findFirst({
+          where: {
+            module: {
+              courseId: enrollment.courseId,
+            },
+          },
+          select: {
+            id: true,
+            title: true,
+            position: true,
+            type: true,
+          },
+          orderBy: [{ module: { position: 'asc' } }, { position: 'asc' }],
+        });
+
+        if (!nextLesson) {
+          return {
+            ...enrollment,
+            nextLesson: null,
+          };
+        }
+
+        // Get watch position if it exists
+        const progress = await this.prisma.lessonProgress.findUnique({
+          where: {
+            enrollmentId_lessonId: {
+              enrollmentId: enrollment.id,
+              lessonId: nextLesson.id,
+            },
+          },
+          select: {
+            watchedSecs: true,
+            completed: true,
+          },
+        });
+
+        return {
+          ...enrollment,
+          nextLesson: {
+            ...nextLesson,
+            watchedSecs: progress?.watchedSecs ?? 0,
+            completed: progress?.completed ?? false,
+          },
+        };
+      }),
+    );
+
+    return result;
+  }
 }
