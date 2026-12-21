@@ -8,6 +8,7 @@ import {
   Param,
   Query,
   UseGuards,
+  Res,
 } from '@nestjs/common';
 import { PayoutsService } from './payouts.service';
 import { PayoutQueryDto } from './dto/payout-query.dto';
@@ -17,10 +18,33 @@ import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../../common/guards/roles.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { UserRole } from '@prisma/client';
+import { Response } from 'express';
 
 @Controller('payouts')
 export class PayoutsController {
   constructor(private readonly payoutsService: PayoutsService) {}
+
+  @UseGuards(JwtAuthGuard)
+  @Get('earnings/export')
+  async exportEarnings(
+    @CurrentUser() user: { id: string; role: UserRole },
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+    @Res() res?: Response,
+  ) {
+    const instructorId = user.id;
+    const fromDate = from ? new Date(from) : undefined;
+    const toDate = to ? new Date(to) : undefined;
+    
+    const csv = await this.payoutsService.exportEarningsCSV(instructorId, fromDate, toDate);
+    
+    // Return CSV file
+    res.set({
+      'Content-Type': 'text/csv',
+      'Content-Disposition': 'attachment; filename="earnings.csv"',
+    });
+    res.send(csv);
+  }
 
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(UserRole.INSTRUCTOR)

@@ -61,6 +61,22 @@ export class CertificatesController {
     return this.certificatesService.issue(adminId, dto.studentId, dto.courseId);
   }
 
+  @Post('bulk')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN)
+  @HttpCode(HttpStatus.CREATED)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Admin bulk-issues certificates for all COMPLETED enrollments without certificates',
+    description: 'Optionally filtered by courseId. Returns report of issued and skipped.',
+  })
+  async issueBulk(
+    @CurrentUser('id') adminId: string,
+    @Body() body?: { courseId?: string },
+  ) {
+    return this.certificatesService.issueBulk(adminId, body?.courseId);
+  }
+
   @Get(':id/admin')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(UserRole.ADMIN)

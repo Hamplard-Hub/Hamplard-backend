@@ -361,8 +361,58 @@ model User {
   leaderboardSnapshots LeaderboardSnapshot[]
   payments            Payment[]
   liveSessionRsvps     LiveSessionRsvp[]     @relation("UserLiveSessionRsvps")
+  followersOf         Follower[]            @relation("Followers")        // issue #492
+  following           Follower[]            @relation("Following")        // issue #492
+  giftsReceived       GiftCode[]            @relation("GiftRecipient")    // issue #493
+  giftsSent           GiftCode[]            @relation("GiftSender")       // issue #493
 
   @@map("users")
+}
+
+// Issue #492 — Instructor followers & course notifications
+model Follower {
+  id          String    @id @default(uuid())
+  followerId  String    // the student who is following
+  instructorId String   // the instructor being followed
+  followedAt  DateTime  @default(now())
+
+  // Relations
+  follower    User      @relation("Followers", fields: [followerId], references: [id], onDelete: Cascade)
+  instructor  User      @relation("Following", fields: [instructorId], references: [id], onDelete: Cascade)
+
+  @@unique([followerId, instructorId])
+  @@index([instructorId])
+  @@index([followerId])
+  @@map("followers")
+}
+
+// Issue #493 — Gift codes for course gifting
+model GiftCode {
+  id              String    @id @default(uuid())
+  code            String    @unique
+  courseId        String
+  senderId        String    // who purchased the gift
+  recipientEmail  String?   // recipient's email (for lookup)
+  recipientPhone  String?   // recipient's phone (for lookup)
+  amountPaid      Decimal   // USDC paid by sender
+  status          String    @default("ACTIVE") // ACTIVE | REDEEMED | EXPIRED
+  enrollmentId    String?   @unique // set when redeemed
+  redeemedAt      DateTime?
+  redeemedBy      String?   // user ID who redeemed (if known)
+  expiresAt       DateTime  // gift code expiration date
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  // Relations
+  course          Course    @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  sender          User      @relation("GiftSender", fields: [senderId], references: [id], onDelete: Cascade)
+  recipient       User?     @relation("GiftRecipient", fields: [redeemedBy], references: [id], onDelete: SetNull)
+
+  @@index([code])
+  @@index([courseId])
+  @@index([senderId])
+  @@index([status, expiresAt])
+  @@map("gift_codes")
 }
 
 model RefreshToken {
@@ -482,6 +532,7 @@ model Course {
   backups       CourseBackup[]
   leaderboardSnapshots LeaderboardSnapshot[]
   announcements Announcement[]
+  giftCodes     GiftCode[]            // issue #493
 
   @@map("courses")
 }

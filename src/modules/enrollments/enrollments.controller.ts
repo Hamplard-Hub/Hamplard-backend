@@ -106,4 +106,40 @@ export class EnrollmentsController {
   ) {
     return this.enrollmentsService.checkPrerequisites(studentId, courseId);
   }
+
+  // ============================================================
+  // GIFT CODES (issue #493)
+  // ============================================================
+
+  @Post('gift')
+  @HttpCode(HttpStatus.CREATED)
+  @ApiOperation({
+    summary: 'Create a gift code for a course',
+    description: 'Caller pays on-chain, recipient receives code (via email/phone)',
+  })
+  createGiftCode(
+    @CurrentUser('id') senderId: string,
+    @Body() body: { courseId: string; recipientEmail?: string; recipientPhone?: string; amountPaid?: number },
+  ) {
+    return this.enrollmentsService.createGiftCode(
+      senderId,
+      body.courseId,
+      body.recipientEmail,
+      body.recipientPhone,
+      body.amountPaid ?? 0,
+    );
+  }
+
+  @Post('gift/redeem')
+  @HttpCode(HttpStatus.CREATED)
+  @ApiOperation({
+    summary: 'Redeem a gift code to enroll in the gifted course',
+    description: 'No payment required. Creates enrollment for the gift recipient.',
+  })
+  redeemGiftCode(
+    @CurrentUser('id') studentId: string,
+    @Body() body: { code: string },
+  ) {
+    return this.enrollmentsService.redeemGiftCode(studentId, body.code);
+  }
 }

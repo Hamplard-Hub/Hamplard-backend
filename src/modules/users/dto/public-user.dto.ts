@@ -15,7 +15,7 @@ export const PUBLIC_USER_SELECT = {
   role: true,
   isVerified: true,
   createdAt: true,
-  _count: { select: { coursesCreated: true, certificates: true } },
+  _count: { select: { coursesCreated: true, certificates: true, followersOf: true } },
 } satisfies Prisma.UserSelect;
 
 export type PublicUserRecord = Prisma.UserGetPayload<{ select: typeof PUBLIC_USER_SELECT }>;
@@ -26,6 +26,9 @@ export class PublicUserStatsDto {
 
   @ApiProperty({ example: 2 })
   certificatesEarned: number;
+
+  @ApiProperty({ example: 15 })
+  followerCount: number;
 }
 
 export class PublicUserDto {
@@ -65,6 +68,7 @@ export class PublicUserDto {
       stats: {
         coursesCreated: record._count.coursesCreated,
         certificatesEarned: record._count.certificates,
+        followerCount: record._count.followersOf,
       },
     };
   }
