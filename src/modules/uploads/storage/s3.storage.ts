@@ -5,6 +5,7 @@ import {
   PutObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  DeleteObjectCommand,
   NotFound,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -53,6 +54,18 @@ export class S3StorageDriver implements StorageDriver {
         this.endpoint ? `, endpoint=${this.endpoint}` : ''
       }`,
     );
+  }
+
+  async deleteFile(relativePath: string): Promise<void> {
+    const { bucket, key } = this.getBucketAndKey(relativePath);
+    try {
+      // S3 DeleteObject is idempotent: a missing key still succeeds.
+      await this.s3Client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+      this.logger.log(`File deleted from S3: ${bucket}/${key}`);
+    } catch (error) {
+      this.logger.error(`Failed to delete file from S3: ${bucket}/${key}`, error);
+      throw error;
+    }
   }
 
   async writeFile(relativePath: string, buffer: Buffer): Promise<void> {

@@ -16,6 +16,7 @@ jest.mock('@aws-sdk/client-s3', () => {
     PutObjectCommand: jest.fn(),
     GetObjectCommand: jest.fn(),
     HeadObjectCommand: jest.fn(),
+    DeleteObjectCommand: jest.fn(),
     NotFound: class NotFound extends Error {},
   };
 });
@@ -55,6 +56,13 @@ describe('Storage Drivers', () => {
       const result = await driver.readFile(relativePath);
 
       expect(result).toEqual(content);
+    });
+
+    it('should delete a file and treat deleting a missing file as success (#499)', async () => {
+      await driver.writeFile('test/to-delete.txt', Buffer.from('x'));
+      await driver.deleteFile('test/to-delete.txt');
+      expect(await driver.fileExists('test/to-delete.txt')).toBe(false);
+      await expect(driver.deleteFile('test/to-delete.txt')).resolves.toBeUndefined();
     });
 
     it('should return null for non-existent file', async () => {
@@ -131,6 +139,17 @@ describe('Storage Drivers', () => {
       await driver.writeFile(relativePath, content);
 
       expect(mockS3Client.send).toHaveBeenCalledTimes(1);
+    });
+
+    it('should delete a file from S3 (#499)', async () => {
+      mockS3Client.send.mockResolvedValueOnce({});
+      await driver.deleteFile('test/sample.txt');
+      expect(mockS3Client.send).toHaveBeenCalledTimes(1);
+    });
+
+    it('should propagate S3 delete failures (#499)', async () => {
+      mockS3Client.send.mockRejectedValueOnce(new Error('boom'));
+      await expect(driver.deleteFile('test/sample.txt')).rejects.toThrow('boom');
     });
 
     it('should read file from S3', async () => {

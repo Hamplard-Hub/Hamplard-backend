@@ -19,6 +19,12 @@ export interface StorageDriver {
   readFile(relativePath: string): Promise<Buffer | null>;
 
   /**
+   * Delete a file. Must be idempotent: deleting a missing file succeeds.
+   * @param relativePath Path relative to storage root
+   */
+  deleteFile(relativePath: string): Promise<void>;
+
+  /**
    * Check if a file exists in storage.
    * @param relativePath Path relative to storage root
    * @returns True if file exists

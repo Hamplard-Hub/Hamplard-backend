@@ -11,6 +11,7 @@ import { CdnService } from '../uploads/cdn.service';
 import { CertificatesService } from '../certificates/certificates.service';
 import { PathCertificatesService } from '../certificates/path-certificates.service';
 import { QueueService } from '../../common/queue/queue.service';
+import { presentLessonResource } from './lesson-resource.presenter';
 
 @Injectable()
 export class LessonsService {
@@ -131,6 +132,7 @@ export class LessonsService {
       },
     });
 
+    await this.mirrorLegacyResourceUrl(lesson.id, data.resourceUrl);
     await this.recomputeCourseCounters(module.courseId);
 
     return lesson;
@@ -140,7 +142,7 @@ export class LessonsService {
   // CONTENT MANAGEMENT: UPDATE / DELETE / REORDER (#330)
   // ----------------------------------------------------------
 
-  private async verifyLessonOwnership(
+  async verifyLessonOwnership(
     lessonId: string,
     user?: { id?: string; stellarAddress?: string; role?: string },
   ) {
@@ -235,6 +237,10 @@ export class LessonsService {
       where: { id: lessonId },
       data: updateData as Prisma.LessonUpdateInput,
     });
+
+    if (data.resourceUrl !== undefined) {
+      await this.mirrorLegacyResourceUrl(lessonId, data.resourceUrl);
+    }
 
     if (data.videoDuration !== undefined) {
       await this.recomputeCourseCounters(lesson.module.courseId);
@@ -438,7 +444,32 @@ export class LessonsService {
    */
   async findLessonForViewer(lessonId: string) {
     const lesson = await this.findLesson(lessonId);
-    return this.withSignedVideoUrl(lesson);
+    // Issue #499: downloadable resources, each with a short-lived signed URL.
+    // Legacy `resourceUrl` stays on the lesson for backward compatibility; it is
+    // mirrored into `resources`, which is the source of truth going forward.
+    const resources = await this.prisma.lessonResource.findMany({
+      where: { lessonId },
+      orderBy: { createdAt: 'asc' },
+    });
+    return {
+      ...this.withSignedVideoUrl(lesson),
+      resources: resources.map((row) => presentLessonResource(row, this.cdn)),
+    };
+  }
+
+  /**
+   * Keeps lesson_resources in step with the deprecated Lesson.resourceUrl so
+   * consumers still writing the old field see the file in the new list.
+   * Idempotent through the (lessonId, url) unique key; blank values are ignored.
+   */
+  private async mirrorLegacyResourceUrl(lessonId: string, resourceUrl?: string | null) {
+    const url = resourceUrl?.trim();
+    if (!url) return;
+    const name = url.replace(/[?#].*$/, '').split('/').filter(Boolean).pop()?.slice(0, 255) ?? null;
+    await this.prisma.lessonResource.createMany({
+      data: [{ lessonId, url, title: name ?? 'Lesson resource', fileName: name }],
+      skipDuplicates: true,
+    });
   }
 
   /** Swaps a lesson's stored videoUrl for a short-lived signed URL (issue #335). */
