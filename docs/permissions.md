@@ -30,7 +30,7 @@ the same access rule are grouped in a row; every route is listed.
 
 | Endpoint(s) | Anonymous | Student | Instructor-owner | Instructor-other | Admin | Ownership / condition |
 |---|---:|---:|---:|---:|---:|---|
-| `GET /health`, `GET /health/checkpoint` | ✓ | ✓ | ✓ | ✓ | ✓ | Public health data |
+| `GET /health`, `GET /health/live`, `GET /health/ready`, `GET /health/checkpoint` | ✓ | ✓ | ✓ | ✓ | ✓ | Public health data |
 | `GET /auth/nonce`, `POST /auth/login`, `POST /auth/refresh` | ✓ | ✓ | ✓ | ✓ | ✓ | Authentication/bootstrap endpoints |
 | `GET /auth/google`, `GET /auth/google/callback`, `POST /auth/google/exchange`, `POST /auth/google/token` | ✓ | ✓ | ✓ | ✓ | ✓ | Feature-flag/provider checks still apply |
 | `GET /courses`, `GET /courses/categories`, `GET /courses/:id`, `GET /courses/:id/checkout` | ✓ | ✓ | ✓ | ✓ | ✓ | Course visibility and viewer-specific detail are applied by the course service |

@@ -16,6 +16,21 @@ export function normalizeApiPrefix(raw?: string): string {
   return trimmed ? `/${trimmed}` : '';
 }
 
+/**
+ * Orchestrator probe endpoints (issue #500): GET <prefix>/health/live and
+ * <prefix>/health/ready. Matched exactly (optional trailing slash) so that
+ * exempting them can never exempt unrelated routes.
+ */
+export function isHealthProbePath(path: string, apiPrefix: string): boolean {
+  const clean = path.split('?')[0].replace(/\/+$/, '');
+  return clean === `${apiPrefix}/health/live` || clean === `${apiPrefix}/health/ready`;
+}
+
+/** Whole-segment prefix match: "/docs" matches "/docs" and "/docs/x", not "/docsfoo". */
+function matchesPrefix(path: string, prefix: string): boolean {
+  return path === prefix || path.startsWith(`${prefix}/`);
+}
+
 @Injectable()
 export class RateLimitMiddleware implements NestMiddleware {
   private readonly logger = new Logger(RateLimitMiddleware.name);
@@ -27,6 +42,7 @@ export class RateLimitMiddleware implements NestMiddleware {
   private readonly exemptIps: Set<string>;
   private readonly sensitivePrefixes: string[];
   private readonly exemptPrefixes: string[];
+  private readonly apiPrefix: string;
 
   constructor(
     private readonly config: ConfigService,
@@ -37,9 +53,9 @@ export class RateLimitMiddleware implements NestMiddleware {
     this.standardMax  = this.config.get<number>('RATE_LIMIT_STANDARD_MAX', 100);
     this.sensitiveMax = this.config.get<number>('RATE_LIMIT_SENSITIVE_MAX', 10);
 
-    const apiPrefix = normalizeApiPrefix(
+    const apiPrefix = (this.apiPrefix = normalizeApiPrefix(
       this.config.get<string>('API_PREFIX', 'api/v1'),
-    );
+    ));
     this.sensitivePrefixes = [`${apiPrefix}/auth`];
     this.exemptPrefixes    = [`${apiPrefix}/health`, '/docs', '/docs-json'];
 
@@ -57,7 +73,8 @@ export class RateLimitMiddleware implements NestMiddleware {
     const path = req.originalUrl.split('?')[0];
 
     if (
-      this.exemptPrefixes.some((p) => path.startsWith(p)) ||
+      isHealthProbePath(path, this.apiPrefix) ||
+      this.exemptPrefixes.some((p) => matchesPrefix(path, p)) ||
       this.exemptIps.has(req.ip ?? '')
     ) {
       return next();

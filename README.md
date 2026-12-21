@@ -81,7 +81,7 @@ The backend is the content and user management layer of Hamplard. It handles eve
 | `EventsModule` | Stellar RPC event poller (5s cron) — syncs on-chain events to DB |
 | `NotificationsModule` | In-app + email (Nodemailer) notifications |
 | `UploadsModule` | Multer file uploads — video (500MB), thumbnail (5MB), resource (50MB), assignment (100MB) |
-| `HealthModule` | `/health` DB ping endpoint |
+| `HealthModule` | `/health` (DB, poller, scanner), `/health/live` (liveness) and `/health/ready` (readiness) — see [docs/HEALTH_CHECKS.md](docs/HEALTH_CHECKS.md) |
 
 ---
 

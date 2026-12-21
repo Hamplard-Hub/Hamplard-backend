@@ -956,7 +956,7 @@ POST /enrollments/fraud/:flagId/void     # Confirm fraud, void enrollment
 
 **Health Check (Exempt):**
 ```typescript
-/health      → No rate limit (monitoring)
+/health, /health/live, /health/ready → No rate limit (monitoring; probes are matched exactly)
 ```
 
 ---
@@ -1047,9 +1047,11 @@ TRUST_PROXY=1  # Behind load balancer
 ### Health Checks
 
 ```bash
-GET /health                      # DB + Redis ping
+GET /health                      # DB, event poller, virus scanner
+GET /health/live                 # Liveness: process only, no dependency calls
+GET /health/ready                # Readiness: DB + Redis with timeouts (503 when down)
 GET /health/checkpoint           # Event poller status
-GET /health/detailed             # Full system status
+# See docs/HEALTH_CHECKS.md
 ```
 
 ### Logging (Pino)
