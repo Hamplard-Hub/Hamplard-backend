@@ -22,6 +22,7 @@ import { Prisma, DataExportJobStatus } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { QueueService } from '../../common/queue/queue.service';
 import { CronMonitorService } from '../cron-monitor/cron-monitor.service';
+import { DistributedLockService } from '../../common/scheduling/distributed-lock.service';
 
 /** A completed export is downloadable for 7 days before it is destroyed. */
 const EXPORT_RETENTION_DAYS = 7;
@@ -108,6 +109,7 @@ export class DataExportService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly queueService: QueueService,
+    private readonly lockService: DistributedLockService,
     @Optional() private readonly cronMonitor?: CronMonitorService,
   ) {}
 
@@ -445,12 +447,14 @@ export class DataExportService {
   @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT, { name: 'data-export-cleanup' })
   async handleScheduledCleanup() {
     const doCleanup = async () => {
-      try {
-        await this.cleanupExpiredExports();
-      } catch (error: any) {
-        this.logger.error(`Scheduled data export cleanup failed: ${error?.message}`);
-        throw error;
-      }
+      return this.lockService.withLock('data-export-cleanup', 1 * 60 * 60 * 1000, async () => {
+        try {
+          await this.cleanupExpiredExports();
+        } catch (error: any) {
+          this.logger.error(`Scheduled data export cleanup failed: ${error?.message}`);
+          throw error;
+        }
+      });
     };
 
     if (this.cronMonitor) {

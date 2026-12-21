@@ -3,6 +3,7 @@ import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { CronMonitorService } from '../cron-monitor/cron-monitor.service';
+import { DistributedLockService } from '../../common/scheduling/distributed-lock.service';
 import { QueueService } from '../queue/queue.service';
 import { NotificationType, UserRole } from '@prisma/client';
 import { ConfigureCourseDripDto } from './dto/configure-course-drip.dto';
@@ -23,6 +24,7 @@ export class DripScheduleService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly notifications: NotificationsService,
+    private readonly lockService: DistributedLockService,
     @Optional() private readonly cronMonitor?: CronMonitorService,
     @Optional() private readonly queueService?: QueueService,
   ) {}
@@ -543,31 +545,33 @@ export class DripScheduleService {
 
   /**
    * Cron job that checks for newly unlocked lessons and notifies enrolled students.
+   * Issue #578: Use distributed lock to prevent duplicate runs across instances
    */
   @Cron('0 */10 * * * *')
   async notifyNewlyUnlockedLessons() {
     const doNotify = async () => {
-      const now = new Date();
-      let totalProcessed = 0;
+      return this.lockService.withLock('drip-schedule-notify', 10 * 60 * 1000, async () => {
+        const now = new Date();
+        let totalProcessed = 0;
 
-      for (let batch = 0; batch < MAX_NOTIFICATION_BATCHES_PER_TICK; batch++) {
-        const pendingUnlocks = await this.prisma.enrollmentLessonUnlock.findMany({
-          where: {
-            unlockAt: { lte: now },
-            notifiedAt: null,
-            notificationAttempts: { lt: MAX_NOTIFICATION_ATTEMPTS },
-          },
-          include: {
-            enrollment: {
-              select: { studentId: true, enrolledAt: true, course: { select: { title: true } } },
+        for (let batch = 0; batch < MAX_NOTIFICATION_BATCHES_PER_TICK; batch++) {
+          const pendingUnlocks = await this.prisma.enrollmentLessonUnlock.findMany({
+            where: {
+              unlockAt: { lte: now },
+              notifiedAt: null,
+              notificationAttempts: { lt: MAX_NOTIFICATION_ATTEMPTS },
             },
-            lesson: { select: { title: true } },
-          },
-          orderBy: { unlockAt: 'asc' },
-          take: NOTIFICATION_BATCH_SIZE,
-        });
+            include: {
+              enrollment: {
+                select: { studentId: true, enrolledAt: true, course: { select: { title: true } } },
+              },
+              lesson: { select: { title: true } },
+            },
+            orderBy: { unlockAt: 'asc' },
+            take: NOTIFICATION_BATCH_SIZE,
+          });
 
-        if (pendingUnlocks.length === 0) break;
+          if (pendingUnlocks.length === 0) break;
 
         for (const unlock of pendingUnlocks) {
           totalProcessed++;
@@ -626,7 +630,8 @@ export class DripScheduleService {
         if (pendingUnlocks.length < NOTIFICATION_BATCH_SIZE) break;
       }
 
-      return { processed: totalProcessed };
+        return { processed: totalProcessed };
+      });
     };
 
     if (this.cronMonitor) {
