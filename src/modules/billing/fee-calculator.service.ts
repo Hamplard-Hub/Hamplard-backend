@@ -1,6 +1,7 @@
 // fee-calculator.service.ts
 import { Injectable, BadRequestException, NotFoundException, Logger } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { StellarService } from '../../common/stellar/stellar.service';
 
 export interface FeeBreakdown {
   currency: string;
@@ -24,7 +25,10 @@ export class FeeCalculatorService {
 
   private taxRateCache: { rates: Map<string, number>; loadedAt: number } | null = null;
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly stellar: StellarService,
+  ) {}
 
   // ----------------------------------------------------------
   // TAX RATES — admin-configurable, stored in `tax_rates`
@@ -107,6 +111,38 @@ export class FeeCalculatorService {
   /** Rounds to 2 decimal places, the smallest unit tracked for USDC amounts. */
   round(value: number): number {
     return Math.round((value + Number.EPSILON) * 100) / 100;
+  }
+
+  /**
+   * Get fee breakdown from contract simulation for on-chain payments.
+   * This ensures parity with the contract's actual quote_enrollment function.
+   * Issue #576: Prevents drift when contract rules change (per-course overrides, risk surcharges).
+   */
+  async getQuoteFromContract(params: {
+    courseId: string;
+    amount: number;
+  }): Promise<FeeBreakdown> {
+    try {
+      const { courseId, amount } = params;
+      
+      // Call contract.quote_enrollment(courseId, amount)
+      const breakdown = await this.stellar.quoteEnrollment(courseId, amount);
+      
+      return {
+        currency: 'USDC',
+        basePrice: this.round(amount),
+        platformFeePercent: breakdown.platformFeePercent,
+        platformFeeAmount: this.round(breakdown.platformFeeAmount),
+        instructorPayout: this.round(breakdown.instructorPayout),
+        region: 'ON_CHAIN',
+        taxRatePercent: 0, // Tax handled on-chain
+        taxAmount: 0,
+        totalPayable: this.round(breakdown.totalPayable),
+      };
+    } catch (error) {
+      this.logger.error(`Failed to get quote from contract: ${error.message}`);
+      throw new BadRequestException('Unable to calculate on-chain fees. Please try again.');
+    }
   }
 
   async computeBreakdown(params: {
