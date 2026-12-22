@@ -2,11 +2,12 @@
 import {
   Injectable, NotFoundException, ForbiddenException, BadRequestException, Logger, Optional,
 } from '@nestjs/common';
-import { Prisma, UserRole } from '@prisma/client';
+import { NotificationType, Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { DripScheduleService } from './drip-schedule.service';
 import { AnalyticsService } from '../analytics/analytics.service';
 import { SERVER_ANALYTICS_EVENTS } from '../analytics/dto/track-analytics-event.dto';
+import { NotificationsService } from '../notifications/notifications.service';
 import { CdnService } from '../uploads/cdn.service';
 import { CertificatesService } from '../certificates/certificates.service';
 import { PathCertificatesService } from '../certificates/path-certificates.service';
@@ -20,6 +21,7 @@ export class LessonsService {
     private readonly prisma: PrismaService,
     private readonly analytics: AnalyticsService,
     private readonly dripSchedule: DripScheduleService,
+    private readonly notifications: NotificationsService,
     private readonly cdn: CdnService,
     @Optional() private readonly certificatesService?: CertificatesService,
     @Optional() private readonly queueService?: QueueService,
@@ -677,7 +679,14 @@ export class LessonsService {
   private async recalculateProgress(enrollmentId: string) {
     const enrollment = await this.prisma.enrollment.findUnique({
       where: { id: enrollmentId },
-      include: { course: { include: { modules: { include: { lessons: true } } } } },
+      include: {
+        course: {
+          include: {
+            instructor: { select: { id: true } },
+            modules: { include: { lessons: true } },
+          },
+        },
+      },
     });
     if (!enrollment) return;
 
@@ -691,16 +700,33 @@ export class LessonsService {
 
     const progressPercent = Math.round((completed / total) * 100);
 
-    await this.prisma.enrollment.update({
-      where: { id: enrollmentId },
-      data: {
-        progressPercent,
-        ...(progressPercent === 100 ? {
-          status:      'COMPLETED',
+    let newlyCompleted = false;
+    if (progressPercent === 100) {
+      const completion = await this.prisma.enrollment.updateMany({
+        where: { id: enrollmentId, status: { not: 'COMPLETED' } },
+        data: {
+          progressPercent,
+          status: 'COMPLETED',
           completedAt: new Date(),
-        } : {}),
-      },
-    });
+        },
+      });
+      newlyCompleted = completion.count > 0;
+      if (!newlyCompleted) {
+        await this.prisma.enrollment.update({
+          where: { id: enrollmentId },
+          data: { progressPercent },
+        });
+      }
+    } else {
+      await this.prisma.enrollment.update({
+        where: { id: enrollmentId },
+        data: { progressPercent },
+      });
+    }
+
+    if (newlyCompleted) {
+      await this.notifyCourseCompletion(enrollment);
+    }
 
     if (progressPercent === 100) {
       try {
@@ -717,6 +743,35 @@ export class LessonsService {
 
     this.logger.debug(`Enrollment ${enrollmentId} progress: ${progressPercent}%`);
     return progressPercent;
+  }
+
+  private async notifyCourseCompletion(enrollment: {
+    id: string;
+    studentId: string;
+    courseId: string;
+    course: { title: string; instructor: { id: string } };
+  }) {
+    const { course, studentId } = enrollment;
+    const recipients = new Set([studentId, course.instructor.id]);
+    const data = {
+      courseId: enrollment.courseId,
+      enrollmentId: enrollment.id,
+      progressPercent: 100,
+    };
+
+    await Promise.all(
+      [...recipients].map((userId) =>
+        this.notifications.notifyUser(
+          userId,
+          NotificationType.COURSE_COMPLETED,
+          userId === studentId ? `Course completed: ${course.title}` : 'A student completed your course',
+          userId === studentId
+            ? `Congratulations! You have completed "${course.title}" (100%). Your certificate will be issued shortly.`
+            : `A student has completed "${course.title}".`,
+          data,
+        ),
+      ),
+    );
   }
 
   /** Issues course and path certificates in-process when the queue is unavailable. */
