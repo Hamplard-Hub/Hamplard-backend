@@ -665,24 +665,28 @@ describe('EventsService — Soroban ScVal event decoding (Issue #226)', () => {
       handler: 'handleCourseRegistered',
       value: xdr.ScVal.scvString('COURSE-1'),
       expected: 'COURSE-1',
+      decoded: { courseId: 'COURSE-1' },
     },
     {
       eventName: 'course_approved',
       handler: 'handleCourseApproved',
       value: xdr.ScVal.scvString('COURSE-1'),
       expected: 'COURSE-1',
+      decoded: { courseId: 'COURSE-1' },
     },
     {
       eventName: 'course_paused',
       handler: 'handleCoursePaused',
       value: xdr.ScVal.scvString('COURSE-1'),
       expected: 'COURSE-1',
+      decoded: { courseId: 'COURSE-1' },
     },
     {
       eventName: 'course_archived',
       handler: 'handleCourseArchived',
       value: xdr.ScVal.scvString('COURSE-1'),
       expected: 'COURSE-1',
+      decoded: { courseId: 'COURSE-1' },
     },
     {
       eventName: 'student_enrolled',
@@ -693,6 +697,7 @@ describe('EventsService — Soroban ScVal event decoding (Issue #226)', () => {
         nativeToScVal(largeAmount, { type: 'i128' }),
       ),
       expected: ['COURSE-1', studentAddress, largeAmount.toString()],
+      decoded: { courseId: 'COURSE-1', student: studentAddress, amountPaid: largeAmount.toString() },
     },
     {
       eventName: 'course_completed',
@@ -702,6 +707,7 @@ describe('EventsService — Soroban ScVal event decoding (Issue #226)', () => {
         new Address(studentAddress).toScVal(),
       ),
       expected: ['COURSE-1', studentAddress],
+      decoded: { courseId: 'COURSE-1', student: studentAddress },
     },
     {
       eventName: 'certificate_issued',
@@ -712,12 +718,14 @@ describe('EventsService — Soroban ScVal event decoding (Issue #226)', () => {
         xdr.ScVal.scvString('COURSE-1'),
       ),
       expected: ['CERT-1', studentAddress, 'COURSE-1'],
+      decoded: { certificateId: 'CERT-1', student: studentAddress, courseId: 'COURSE-1' },
     },
     {
       eventName: 'certificate_revoked',
       handler: 'handleCertificateRevoked',
       value: xdr.ScVal.scvString('CERT-1'),
       expected: 'CERT-1',
+      decoded: { certificateId: 'CERT-1' },
     },
   ];
 
@@ -759,7 +767,9 @@ describe('EventsService — Soroban ScVal event decoding (Issue #226)', () => {
 
     await (service as any).processEvent(event);
 
-    expect(handler).toHaveBeenCalledWith(fixture.expected);
+    // Handlers receive the versioned decoder output (Issue #597); the raw
+    // normalized payload is still what gets persisted.
+    expect(handler).toHaveBeenCalledWith(fixture.decoded);
     expect(rows[0]).toEqual(
       expect.objectContaining({
         eventName: fixture.eventName,

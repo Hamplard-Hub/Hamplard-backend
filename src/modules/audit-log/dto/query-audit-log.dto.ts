@@ -1,4 +1,5 @@
-import { IsEnum, IsNumber, IsOptional, IsString, Min } from 'class-validator';
+import { ApiPropertyOptional } from '@nestjs/swagger';
+import { IsEnum, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 import { Type } from 'class-transformer';
 import { AuditAction, AuditTargetType } from '@prisma/client';
 
@@ -27,15 +28,19 @@ export class QueryAuditLogDto {
   @IsString()
   to?: string;
 
+  @ApiPropertyOptional({
+    description: 'Opaque cursor from the previous page\'s `nextCursor`. Omit for the first page.',
+  })
   @IsOptional()
-  @Type(() => Number)
-  @IsNumber()
-  @Min(1)
-  page?: number;
+  @IsString()
+  @MaxLength(512)
+  cursor?: string;
 
+  @ApiPropertyOptional({ default: 10, minimum: 1, maximum: 100 })
   @IsOptional()
   @Type(() => Number)
-  @IsNumber()
+  @IsInt()
   @Min(1)
+  @Max(100)
   limit?: number;
 }

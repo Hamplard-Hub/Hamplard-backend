@@ -9,6 +9,7 @@ import { QueueService } from '../../common/queue/queue.service';
 import { CronMonitorService } from '../cron-monitor/cron-monitor.service';
 import { UpdateNotificationPreferenceDto } from './dto/update-notification-preference.dto';
 import { getBooleanConfig } from '../../common/utils/config.utils';
+import { paginateByCursor, withCursorWhere } from '../../common/dto/cursor-pagination.dto';
 
 type ChannelState = { email: boolean; push: boolean; inApp: boolean };
 
@@ -139,24 +140,25 @@ export class NotificationsService {
     }
   }
 
-  async findForUser(userId: string, unreadOnly = false, page = 1, limit = 20) {
+  /**
+   * Inbox page for a user, newest first. Uses keyset pagination over
+   * (createdAt, id) (Issue #593) so deep pages stay as cheap as the first.
+   */
+  async findForUser(userId: string, unreadOnly = false, cursor?: string, limit = 20) {
     const where: any = { userId };
     if (unreadOnly) where.read = false;
 
     const hiddenTypes = await this.getInAppDisabledTypes(userId);
     if (hiddenTypes.length) where.type = { notIn: hiddenTypes };
 
-    const [notifications, total] = await this.prisma.$transaction([
-      this.prisma.notification.findMany({
-        where,
-        orderBy: { createdAt: 'desc' },
-        skip: (page - 1) * limit,
-        take: limit,
-      }),
-      this.prisma.notification.count({ where }),
-    ]);
-
-    return { data: notifications, meta: { total, page, limit } };
+    return paginateByCursor(
+      { cursor, limit, sortField: 'createdAt' },
+      (args) =>
+        this.prisma.notification.findMany({
+          ...args,
+          where: withCursorWhere(where, args.where),
+        }),
+    );
   }
 
   async getUnreadCount(userId: string) {

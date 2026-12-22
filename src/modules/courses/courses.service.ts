@@ -12,8 +12,11 @@ import { CdnService } from '../uploads/cdn.service';
 import { CourseStatus, NotificationType, UserRole, AuditAction, AuditTargetType, EnrollmentStatus } from '@prisma/client';
 import { CreateCourseDto } from './dto/create-course.dto';
 import { UpdateCourseDto } from './dto/update-course.dto';
-import { SetPrerequisitesDto } from './dto/set-prerequisites.dto';
+import { MAX_COURSE_PREREQUISITES, SetPrerequisitesDto } from './dto/set-prerequisites.dto';
 import { ManualCourseStatus } from './dto/change-course-status.dto';
+
+/** Wishlist entries read per batch for price-drop notifications (Issue #592). */
+const PRICE_DROP_FANOUT_BATCH_SIZE = 500;
 
 /** Authenticated caller as attached to the request by JwtStrategy. */
 export interface CourseActor {
@@ -53,22 +56,33 @@ export class CoursesService {
   ): Promise<void> {
     if (currentPrice >= previousPrice) return;
 
-    const wishlistItems = await this.prisma.wishlistItem.findMany({
-      where: { courseId },
-      select: { studentId: true },
-    });
+    // Wishlist entries are read in id-ordered batches (Issue #592) so a
+    // heavily wishlisted course never loads every entry at once.
+    let cursor: string | undefined;
+    while (true) {
+      const wishlistItems = await this.prisma.wishlistItem.findMany({
+        where: { courseId },
+        select: { id: true, studentId: true },
+        orderBy: { id: 'asc' },
+        take: PRICE_DROP_FANOUT_BATCH_SIZE,
+        ...(cursor ? { skip: 1, cursor: { id: cursor } } : {}),
+      });
 
-    await Promise.all(
-      wishlistItems.map(({ studentId }) =>
-        this.notifications.notifyUser(
-          studentId,
-          NotificationType.COURSE_PRICE_DROP,
-          'A wishlisted course is now cheaper',
-          `The price of "${courseTitle}" dropped from ${previousPrice} to ${currentPrice}.`,
-          { courseId, previousPrice, currentPrice },
+      await Promise.all(
+        wishlistItems.map(({ studentId }) =>
+          this.notifications.notifyUser(
+            studentId,
+            NotificationType.COURSE_PRICE_DROP,
+            'A wishlisted course is now cheaper',
+            `The price of "${courseTitle}" dropped from ${previousPrice} to ${currentPrice}.`,
+            { courseId, previousPrice, currentPrice },
+          ),
         ),
-      ),
-    );
+      );
+
+      if (wishlistItems.length < PRICE_DROP_FANOUT_BATCH_SIZE) break;
+      cursor = wishlistItems[wishlistItems.length - 1].id;
+    }
   }
 
   /**
@@ -768,6 +782,8 @@ export class CoursesService {
     const rows = await this.prisma.coursePrerequisite.findMany({
       where: { courseId },
       orderBy: { prerequisiteId: 'asc' },
+      // SetPrerequisitesDto caps the list, so this never truncates (Issue #592).
+      take: MAX_COURSE_PREREQUISITES,
       include: {
         prerequisite: {
           select: {

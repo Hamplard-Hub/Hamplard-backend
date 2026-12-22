@@ -174,25 +174,39 @@ describe('AnalyticsService', () => {
   });
 
   describe('queryRawEvents()', () => {
-    it('returns paginated raw events for admins', async () => {
+    it('returns a cursor page of raw events for admins', async () => {
       mockPrisma.analyticsEvent.findMany.mockResolvedValue([
-        { id: 'evt-1', eventType: 'page_view' },
+        { id: 'evt-1', eventType: 'page_view', occurredAt: new Date() },
       ]);
-      mockPrisma.analyticsEvent.count.mockResolvedValue(1);
 
       const result = await service.queryRawEvents({
         eventType: 'page_view',
-        page: 1,
         limit: 10,
       });
 
-      expect(result.data).toHaveLength(1);
-      expect(result.meta).toEqual({
-        total: 1,
-        page: 1,
-        limit: 10,
-        totalPages: 1,
-      });
+      expect(mockPrisma.analyticsEvent.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { eventType: 'page_view' },
+          orderBy: [{ occurredAt: 'desc' }, { id: 'desc' }],
+          take: 11,
+        }),
+      );
+      expect(result.items).toHaveLength(1);
+      expect(result.nextCursor).toBeNull();
+    });
+
+    it('returns a nextCursor when more events exist', async () => {
+      const rows = Array.from({ length: 3 }, (_, i) => ({
+        id: `evt-${i}`,
+        eventType: 'click',
+        occurredAt: new Date(Date.UTC(2026, 0, 3 - i)),
+      }));
+      mockPrisma.analyticsEvent.findMany.mockResolvedValue(rows);
+
+      const result = await service.queryRawEvents({ limit: 2 });
+
+      expect(result.items.map((e) => e.id)).toEqual(['evt-0', 'evt-1']);
+      expect(result.nextCursor).toEqual(expect.any(String));
     });
   });
 

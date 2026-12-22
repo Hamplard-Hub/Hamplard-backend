@@ -919,6 +919,8 @@ model ChainEvent {
   eventIndex Int      @default(0)
   eventId    String   @unique
   payload    Json
+  /// Contract event payload version resolved by the decoder (Issue #597).
+  eventVersion Int?
   processed  Boolean  @default(false)
   processedAt DateTime?
   handlerError String?

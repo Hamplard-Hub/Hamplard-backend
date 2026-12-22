@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { paginateByCursor, withCursorWhere } from '../../common/dto/cursor-pagination.dto';
 import {
   ANALYTICS_EVENT_TYPES,
   BatchTrackAnalyticsEventsDto,
@@ -117,9 +118,6 @@ export class AnalyticsService {
    * Admin-only raw event query with pagination and filters.
    */
   async queryRawEvents(query: QueryAnalyticsEventsDto) {
-    const page = Math.max(1, query.page ?? 1);
-    const limit = Math.min(200, Math.max(1, query.limit ?? 50));
-    const skip = (page - 1) * limit;
 
     const where: Prisma.AnalyticsEventWhereInput = {};
     if (query.eventType) where.eventType = query.eventType;
@@ -131,25 +129,22 @@ export class AnalyticsService {
       if (query.to) where.occurredAt.lte = new Date(query.to);
     }
 
-    const [data, total] = await Promise.all([
-      this.prisma.analyticsEvent.findMany({
-        where,
-        skip,
-        take: limit,
-        orderBy: { occurredAt: 'desc' },
-      }),
-      this.prisma.analyticsEvent.count({ where }),
-    ]);
-
-    return {
-      data,
-      meta: {
-        total,
-        page,
-        limit,
-        totalPages: Math.ceil(total / limit) || 0,
+    // Keyset pagination over (occurredAt, id) — Issue #593. The events table
+    // is large enough that OFFSET + COUNT(*) per page was the slow part.
+    return paginateByCursor(
+      {
+        cursor: query.cursor,
+        limit: query.limit,
+        sortField: 'occurredAt',
+        maxLimit: 200,
+        defaultLimit: 50,
       },
-    };
+      (args) =>
+        this.prisma.analyticsEvent.findMany({
+          ...args,
+          where: withCursorWhere(where, args.where),
+        }),
+    );
   }
 
   /**

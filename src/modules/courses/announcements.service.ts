@@ -8,6 +8,9 @@ import { QueueService } from '../../common/queue/queue.service';
 import { NotificationType } from '@prisma/client';
 import { CreateAnnouncementDto } from './dto/create-announcement.dto';
 
+/** Enrollments read per batch when fanning out an announcement (Issue #592). */
+const ANNOUNCEMENT_FANOUT_BATCH_SIZE = 500;
+
 export interface CourseActor {
   id: string;
   stellarAddress?: string | null;
@@ -155,11 +158,18 @@ export class AnnouncementsService {
    * This fans out to the notification system which handles rate limiting and delivery.
    */
   private async queueNotificationsForEnrolledStudents(announcement: any): Promise<void> {
-    // Get all enrolled students for the course
-    const enrollments = await this.prisma.enrollment.findMany({
-      where: { courseId: announcement.courseId },
-      select: { studentId: true },
-    });
+    // Enrolled students are read in id-ordered batches (Issue #592) so a
+    // popular course never loads its whole roster into memory at once.
+    const fetchBatch = (cursor?: string) =>
+      this.prisma.enrollment.findMany({
+        where: { courseId: announcement.courseId },
+        select: { id: true, studentId: true },
+        orderBy: { id: 'asc' },
+        take: ANNOUNCEMENT_FANOUT_BATCH_SIZE,
+        ...(cursor ? { skip: 1, cursor: { id: cursor } } : {}),
+      });
+
+    let enrollments = await fetchBatch();
 
     if (!enrollments.length) {
       this.logger.debug(
@@ -174,33 +184,41 @@ export class AnnouncementsService {
       select: { title: true },
     });
 
-    // Queue notification for each student
-    // We use Promise.allSettled to ensure all notifications are queued even if some fail
-    const notificationPromises = enrollments.map((enrollment) =>
-      this.notifications.notifyUser(
-        enrollment.studentId,
-        NotificationType.COURSE_ANNOUNCEMENT,
-        announcement.title,
-        `Announcement from "${course.title}": ${announcement.content}`,
-        {
-          announcementId: announcement.id,
-          courseId: announcement.courseId,
-          instructorName: announcement.createdBy.name,
-        },
-      ),
-    );
+    let total = 0;
+    let failedCount = 0;
+    while (enrollments.length) {
+      // Queue notification for each student
+      // We use Promise.allSettled to ensure all notifications are queued even if some fail
+      const notificationPromises = enrollments.map((enrollment) =>
+        this.notifications.notifyUser(
+          enrollment.studentId,
+          NotificationType.COURSE_ANNOUNCEMENT,
+          announcement.title,
+          `Announcement from "${course.title}": ${announcement.content}`,
+          {
+            announcementId: announcement.id,
+            courseId: announcement.courseId,
+            instructorName: announcement.createdBy.name,
+          },
+        ),
+      );
 
-    const results = await Promise.allSettled(notificationPromises);
+      const results = await Promise.allSettled(notificationPromises);
+      failedCount += results.filter((r) => r.status === 'rejected').length;
+      total += enrollments.length;
+
+      if (enrollments.length < ANNOUNCEMENT_FANOUT_BATCH_SIZE) break;
+      enrollments = await fetchBatch(enrollments[enrollments.length - 1].id);
+    }
 
     // Log any failed notifications (but don't throw)
-    const failedCount = results.filter((r) => r.status === 'rejected').length;
     if (failedCount > 0) {
       this.logger.warn(
-        `${failedCount}/${enrollments.length} notifications failed for announcement ${announcement.id}`,
+        `${failedCount}/${total} notifications failed for announcement ${announcement.id}`,
       );
     } else {
       this.logger.log(
-        `Successfully queued ${enrollments.length} notifications for announcement ${announcement.id}`,
+        `Successfully queued ${total} notifications for announcement ${announcement.id}`,
       );
     }
   }

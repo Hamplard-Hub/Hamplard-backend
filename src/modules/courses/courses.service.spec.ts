@@ -975,10 +975,13 @@ describe('CoursesService status transitions (issue #232)', () => {
 
         await service.update(MOCK_COURSE.id, OWNER, { price: 40 } as any);
 
-        expect(mockPrisma.wishlistItem.findMany).toHaveBeenCalledWith({
-          where: { courseId: MOCK_COURSE.id },
-          select: { studentId: true },
-        });
+        expect(mockPrisma.wishlistItem.findMany).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: { courseId: MOCK_COURSE.id },
+            select: { id: true, studentId: true },
+            take: expect.any(Number),
+          }),
+        );
         expect(mockNotifications.notifyUser).toHaveBeenCalledTimes(2);
         expect(mockNotifications.notifyUser).toHaveBeenNthCalledWith(
           1,
