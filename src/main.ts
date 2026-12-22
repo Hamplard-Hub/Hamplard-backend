@@ -15,6 +15,7 @@ async function bootstrap() {
     // (Buffer), which WebhookSignatureMiddleware needs for HMAC-SHA256 signing.
     rawBody: true,
   });
+  app.enableShutdownHooks();
 
   const config = app.get(ConfigService);
   const port       = config.get<number>('PORT', 3000);

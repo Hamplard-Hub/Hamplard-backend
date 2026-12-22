@@ -280,6 +280,25 @@ npm run test:cov
 
 ---
 
+## Graceful Shutdown
+
+The application handles `SIGTERM` and `SIGINT` through Nest shutdown hooks.
+Active batch cron jobs stop between items and finish their current operation
+before database and Redis connections close. Nest also closes BullMQ workers
+and queues during application shutdown.
+
+To manually verify a deployment-style shutdown:
+
+1. Start the production app with database and Redis available, and wait for an
+   active cron job or queue worker to begin work.
+2. Send `SIGTERM` to the Node process (for example, `kill -TERM <pid>` on
+   Linux/macOS, or terminate the pod with `kubectl delete pod <pod-name>`).
+3. Confirm logs show the notification worker and active cron jobs stopping,
+   followed by database and Redis connections closing, and that the process
+   exits without forced termination.
+
+---
+
 ## Production Checklist
 
 - [ ] Replace in-memory nonce store with Redis

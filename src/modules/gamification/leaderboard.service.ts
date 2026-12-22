@@ -2,6 +2,7 @@ import { Injectable, BadRequestException, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { LeaderboardQueryDto, LeaderboardScope } from './dto/leaderboard-query.dto';
+import { ShutdownAwareCron } from '../../common/shutdown/shutdown-aware-cron';
 
 export interface LeaderboardEntry {
   userId: string;
@@ -14,12 +15,14 @@ export interface LeaderboardEntry {
 }
 
 @Injectable()
-export class LeaderboardService {
+export class LeaderboardService extends ShutdownAwareCron {
   private readonly logger = new Logger(LeaderboardService.name);
   // Store previous rankings per scope/course for rank change calculation
   private previousRanksCache = new Map<string, Map<string, number>>();
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService) {
+    super();
+  }
 
   async getLeaderboard(query: LeaderboardQueryDto) {
     if (query.scope === LeaderboardScope.COURSE && !query.courseId) {
@@ -65,9 +68,13 @@ export class LeaderboardService {
 
   @Cron(CronExpression.EVERY_HOUR)
   async handlePeriodicRecalculation() {
-    this.logger.log('Starting periodic leaderboard ranking recalculation...');
-    await this.recalculateRankings();
-    this.logger.log('Periodic leaderboard ranking recalculation completed.');
+    return this.runCron('leaderboard recalculation', async () => {
+      this.logger.log('Starting periodic leaderboard ranking recalculation...');
+      await this.recalculateRankings();
+      if (!this.isShuttingDown) {
+        this.logger.log('Periodic leaderboard ranking recalculation completed.');
+      }
+    });
   }
 
   async recalculateRankings() {
@@ -85,6 +92,7 @@ export class LeaderboardService {
     });
 
     for (const course of activeCourses) {
+      if (this.isShuttingDown) break;
       const courseRankings = await this.calculateStudentPoints(LeaderboardScope.COURSE, course.id);
       const courseRanksMap = new Map<string, number>();
       courseRankings.forEach((student, index) => {

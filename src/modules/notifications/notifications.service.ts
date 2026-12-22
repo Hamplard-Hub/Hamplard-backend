@@ -5,9 +5,10 @@ import * as nodemailer from 'nodemailer';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { NotificationType } from '@prisma/client';
 import { QueueService } from '../../common/queue/queue.service';
+import { ShutdownAwareCron } from '../../common/shutdown/shutdown-aware-cron';
 
 @Injectable()
-export class NotificationsService {
+export class NotificationsService extends ShutdownAwareCron {
   private readonly logger = new Logger(NotificationsService.name);
   private transporter: nodemailer.Transporter;
 
@@ -16,6 +17,7 @@ export class NotificationsService {
     private readonly config: ConfigService,
     private readonly queueService: QueueService,
   ) {
+    super();
     this.transporter = nodemailer.createTransport({
       host: this.config.get('SMTP_HOST'),
       port: this.config.get<number>('SMTP_PORT', 587),
@@ -247,50 +249,53 @@ export class NotificationsService {
 
   @Cron('0 0 8 * * *')
   async sendDailyDigest() {
-    const users = await this.prisma.notificationDigestPreference.findMany({
-      where: { emailEnabled: true },
-      include: { user: true },
-    });
-
-    for (const entry of users) {
-      const since = entry.lastDigestAt ?? new Date(Date.now() - 24 * 60 * 60 * 1000);
-      const unreadNotifications = await this.prisma.notification.findMany({
-        where: {
-          userId: entry.userId,
-          read: false,
-          createdAt: { gte: since },
-        },
-        orderBy: { createdAt: 'desc' },
+    return this.runCron('daily notification digest', async () => {
+      const users = await this.prisma.notificationDigestPreference.findMany({
+        where: { emailEnabled: true },
+        include: { user: true },
       });
 
-      if (!unreadNotifications.length) {
-        continue;
-      }
-
-      const html = this.renderDigestTemplate(entry.user.name ?? entry.user.email ?? 'there', unreadNotifications);
-      const recipient = entry.user.email;
-      if (!recipient) {
-        this.logger.warn(`Skipping digest for ${entry.userId}: no email address`);
-        continue;
-      }
-
-      try {
-        await this.transporter.sendMail({
-          from: this.config.get('EMAIL_FROM', 'noreply@hamplard.com'),
-          to: recipient,
-          subject: 'Your daily Hamplard digest',
-          text: `You have ${unreadNotifications.length} unread updates.`,
-          html,
+      for (const entry of users) {
+        if (this.isShuttingDown) break;
+        const since = entry.lastDigestAt ?? new Date(Date.now() - 24 * 60 * 60 * 1000);
+        const unreadNotifications = await this.prisma.notification.findMany({
+          where: {
+            userId: entry.userId,
+            read: false,
+            createdAt: { gte: since },
+          },
+          orderBy: { createdAt: 'desc' },
         });
-        await this.prisma.notificationDigestPreference.update({
-          where: { id: entry.id },
-          data: { lastDigestAt: new Date() },
-        });
-        this.logger.log(`Digest email sent to ${recipient}`);
-      } catch (error) {
-        this.logger.error(`Digest email failed for ${recipient}`, error.message);
+
+        if (!unreadNotifications.length) {
+          continue;
+        }
+
+        const html = this.renderDigestTemplate(entry.user.name ?? entry.user.email ?? 'there', unreadNotifications);
+        const recipient = entry.user.email;
+        if (!recipient) {
+          this.logger.warn(`Skipping digest for ${entry.userId}: no email address`);
+          continue;
+        }
+
+        try {
+          await this.transporter.sendMail({
+            from: this.config.get('EMAIL_FROM', 'noreply@hamplard.com'),
+            to: recipient,
+            subject: 'Your daily Hamplard digest',
+            text: `You have ${unreadNotifications.length} unread updates.`,
+            html,
+          });
+          await this.prisma.notificationDigestPreference.update({
+            where: { id: entry.id },
+            data: { lastDigestAt: new Date() },
+          });
+          this.logger.log(`Digest email sent to ${recipient}`);
+        } catch (error) {
+          this.logger.error(`Digest email failed for ${recipient}`, error.message);
+        }
       }
-    }
+    });
   }
 
   /** Emails a generated invoice PDF to the student. */

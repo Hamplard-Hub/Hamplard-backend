@@ -12,6 +12,7 @@ import {
   Prisma,
 } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { ShutdownAwareCron } from '../../common/shutdown/shutdown-aware-cron';
 import {
   RestoreCourseBackupDto,
   RestoreCoursesDto,
@@ -34,10 +35,12 @@ export interface CourseRestoreSummary {
 }
 
 @Injectable()
-export class RestoreService {
+export class RestoreService extends ShutdownAwareCron {
   private readonly logger = new Logger(RestoreService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService) {
+    super();
+  }
 
   /**
    * Queue or immediately execute a course restore from backup payload.
@@ -189,24 +192,27 @@ export class RestoreService {
    */
   @Cron(CronExpression.EVERY_MINUTE)
   async processScheduledRestores() {
-    const due = await this.prisma.courseRestoreJob.findMany({
-      where: {
-        status: CourseRestoreStatus.SCHEDULED,
-        scheduledFor: { lte: new Date() },
-      },
-      take: 5,
-      orderBy: { scheduledFor: 'asc' },
-    });
+    return this.runCron('scheduled course restores', async () => {
+      const due = await this.prisma.courseRestoreJob.findMany({
+        where: {
+          status: CourseRestoreStatus.SCHEDULED,
+          scheduledFor: { lte: new Date() },
+        },
+        take: 5,
+        orderBy: { scheduledFor: 'asc' },
+      });
 
-    for (const job of due) {
-      try {
-        await this.executeJob(job.id);
-      } catch (error) {
-        this.logger.error(
-          `Scheduled restore ${job.id} failed: ${error?.message ?? error}`,
-        );
+      for (const job of due) {
+        if (this.isShuttingDown) break;
+        try {
+          await this.executeJob(job.id);
+        } catch (error) {
+          this.logger.error(
+            `Scheduled restore ${job.id} failed: ${error?.message ?? error}`,
+          );
+        }
       }
-    }
+    });
   }
 
   async executeJob(jobId: string) {
@@ -248,6 +254,10 @@ export class RestoreService {
 
     try {
       for (const course of payload.courses) {
+        if (this.isShuttingDown) {
+          return this.deferJobDuringShutdown(jobId, summary);
+        }
+
         const instructor = await this.prisma.user.findUnique({
           where: { stellarAddress: course.instructorAddress },
           select: { id: true },
@@ -276,12 +286,20 @@ export class RestoreService {
         await this.updateProgress(jobId, completedSteps, totalSteps);
 
         for (const mod of course.modules ?? []) {
+          if (this.isShuttingDown) {
+            return this.deferJobDuringShutdown(jobId, summary);
+          }
+
           const moduleId = await this.restoreModule(course.id, mod);
           summary.modulesRestored += 1;
           completedSteps += 1;
           await this.updateProgress(jobId, completedSteps, totalSteps);
 
           for (const lesson of mod.lessons ?? []) {
+            if (this.isShuttingDown) {
+              return this.deferJobDuringShutdown(jobId, summary);
+            }
+
             await this.restoreLesson(moduleId, lesson);
             summary.lessonsRestored += 1;
             completedSteps += 1;
@@ -479,6 +497,23 @@ export class RestoreService {
     await this.prisma.courseRestoreJob.update({
       where: { id: jobId },
       data: { completedSteps, progressPercent, totalSteps },
+    });
+  }
+
+  private async deferJobDuringShutdown(
+    jobId: string,
+    summary: CourseRestoreSummary,
+  ) {
+    this.logger.warn(`Deferring restore job ${jobId} because shutdown is in progress`);
+    return this.prisma.courseRestoreJob.update({
+      where: { id: jobId },
+      data: {
+        status: CourseRestoreStatus.SCHEDULED,
+        scheduledFor: new Date(),
+        startedAt: null,
+        completedAt: null,
+        summary: summary as unknown as Prisma.InputJsonValue,
+      },
     });
   }
 }

@@ -125,6 +125,39 @@ describe('EventsService — ledger checkpoint (Issue #80)', () => {
 
       expect(mockPrisma.eventPollerCheckpoint.upsert).toHaveBeenCalledTimes(1);
     });
+
+    it('finishes the current event and checkpoints before stopping on shutdown', async () => {
+      let finishEvent: () => void = () => undefined;
+      let eventStarted: () => void = () => undefined;
+      const eventStartedPromise = new Promise<void>((resolve) => {
+        eventStarted = resolve;
+      });
+      const eventGate = new Promise<void>((resolve) => {
+        finishEvent = resolve;
+      });
+      mockPrisma.chainEvent.create.mockImplementationOnce(async () => {
+        eventStarted();
+        await eventGate;
+        return {};
+      });
+      mockStellar.fetchContractEvents.mockResolvedValue([
+        { ledger: 105, topic: ['course_registered'], value: 'COURSE-1', txHash: 'a' },
+        { ledger: 107, topic: ['course_registered'], value: 'COURSE-2', txHash: 'b' },
+      ]);
+
+      const poll = service.pollEvents();
+      await eventStartedPromise;
+      const shutdown = service.onModuleDestroy();
+      finishEvent();
+      await Promise.all([poll, shutdown]);
+
+      expect(mockPrisma.chainEvent.create).toHaveBeenCalledTimes(1);
+      expect(mockPrisma.eventPollerCheckpoint.upsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          update: expect.objectContaining({ lastProcessedLedger: 106 }),
+        }),
+      );
+    });
   });
 
   describe('pollEvents — checkpoint write failures do not block polling', () => {

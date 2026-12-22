@@ -3,6 +3,7 @@ import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { NotificationType } from '@prisma/client';
+import { ShutdownAwareCron } from '../../common/shutdown/shutdown-aware-cron';
 
 export interface ConfigureCourseDripDto {
   enabled: boolean;
@@ -15,13 +16,15 @@ export interface ConfigureLessonDripDto {
 }
 
 @Injectable()
-export class DripScheduleService {
+export class DripScheduleService extends ShutdownAwareCron {
   private readonly logger = new Logger(DripScheduleService.name);
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly notifications: NotificationsService,
-  ) {}
+  ) {
+    super();
+  }
 
   /**
    * Configure drip schedule pacing for a course (Instructor / Admin).
@@ -401,40 +404,43 @@ export class DripScheduleService {
    */
   @Cron('0 */10 * * * *')
   async notifyNewlyUnlockedLessons() {
-    const now = new Date();
+    return this.runCron('newly unlocked lesson notifications', async () => {
+      const now = new Date();
 
-    const pendingUnlocks = await this.prisma.enrollmentLessonUnlock.findMany({
-      where: {
-        unlockAt: { lte: now },
-        notifiedAt: null,
-      },
-      include: {
-        enrollment: {
-          select: { studentId: true, course: { select: { title: true } } },
+      const pendingUnlocks = await this.prisma.enrollmentLessonUnlock.findMany({
+        where: {
+          unlockAt: { lte: now },
+          notifiedAt: null,
         },
-        lesson: { select: { title: true } },
-      },
-      take: 100,
-    });
+        include: {
+          enrollment: {
+            select: { studentId: true, course: { select: { title: true } } },
+          },
+          lesson: { select: { title: true } },
+        },
+        take: 100,
+      });
 
-    for (const unlock of pendingUnlocks) {
-      try {
-        await this.notifications.notifyUser(
-          unlock.enrollment.studentId,
-          NotificationType.LESSON_UNLOCKED,
-          'New Lesson Unlocked! 🔓',
-          `Lesson "${unlock.lesson.title}" in "${unlock.enrollment.course.title}" is now available to learn.`,
-          { lessonId: unlock.lessonId, courseTitle: unlock.enrollment.course.title },
-        );
+      for (const unlock of pendingUnlocks) {
+        if (this.isShuttingDown) break;
+        try {
+          await this.notifications.notifyUser(
+            unlock.enrollment.studentId,
+            NotificationType.LESSON_UNLOCKED,
+            'New Lesson Unlocked! 🔓',
+            `Lesson "${unlock.lesson.title}" in "${unlock.enrollment.course.title}" is now available to learn.`,
+            { lessonId: unlock.lessonId, courseTitle: unlock.enrollment.course.title },
+          );
 
-        await this.prisma.enrollmentLessonUnlock.update({
-          where: { id: unlock.id },
-          data: { notifiedAt: now },
-        });
-      } catch (err) {
-        this.logger.error(`Failed to notify student for unlock ${unlock.id}: ${err.message}`);
+          await this.prisma.enrollmentLessonUnlock.update({
+            where: { id: unlock.id },
+            data: { notifiedAt: now },
+          });
+        } catch (err) {
+          this.logger.error(`Failed to notify student for unlock ${unlock.id}: ${err.message}`);
+        }
       }
-    }
+    });
   }
 
   private async assertCourseOwnership(courseId: string, instructorIdOrAddress: string) {

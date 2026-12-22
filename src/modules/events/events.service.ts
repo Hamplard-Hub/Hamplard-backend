@@ -5,6 +5,7 @@ import { StellarService } from '../../common/stellar/stellar.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { CoursesService } from '../courses/courses.service';
 import { NotificationType } from '@prisma/client';
+import { ShutdownAwareCron } from '../../common/shutdown/shutdown-aware-cron';
 
 /** Fixed primary key for the singleton poller checkpoint row. */
 export const EVENT_POLLER_CHECKPOINT_KEY = 'stellar-event-poller';
@@ -46,7 +47,7 @@ export interface CheckpointStatus {
  * restart or crash does not skip events that landed while the process was down.
  */
 @Injectable()
-export class EventsService implements OnModuleInit {
+export class EventsService extends ShutdownAwareCron implements OnModuleInit {
   private readonly logger = new Logger(EventsService.name);
   private lastProcessedLedger = 0;
 
@@ -61,7 +62,9 @@ export class EventsService implements OnModuleInit {
     private readonly stellar: StellarService,
     private readonly notifications: NotificationsService,
     private readonly courses: CoursesService,
-  ) {}
+  ) {
+    super();
+  }
 
   async onModuleInit() {
     const checkpoint = await this.loadCheckpoint();
@@ -103,25 +106,28 @@ export class EventsService implements OnModuleInit {
 
   @Cron(CronExpression.EVERY_5_SECONDS)
   async pollEvents() {
-    try {
-      const events = await this.stellar.fetchContractEvents(this.lastProcessedLedger);
+    return this.runCron('Stellar event polling', async () => {
+      try {
+        const events = await this.stellar.fetchContractEvents(this.lastProcessedLedger);
 
-      if (events.length) {
-        this.logger.log(`Processing ${events.length} chain event(s)`);
+        if (events.length) {
+          this.logger.log(`Processing ${events.length} chain event(s)`);
 
-        for (const event of events) {
-          await this.processEvent(event);
-          this.lastProcessedLedger = Math.max(this.lastProcessedLedger, event.ledger + 1);
+          for (const event of events) {
+            if (this.isShuttingDown) break;
+            await this.processEvent(event);
+            this.lastProcessedLedger = Math.max(this.lastProcessedLedger, event.ledger + 1);
+          }
         }
+      } catch (error) {
+        this.logger.error('Event polling failed', error.message);
+      } finally {
+        // Persist progress even when a poll finds nothing — a checkpoint write
+        // failure is logged but never allowed to stop the poll loop.
+        this.lastPolledAt = new Date();
+        await this.persistCheckpoint();
       }
-    } catch (error) {
-      this.logger.error('Event polling failed', error.message);
-    } finally {
-      // Persist progress even when a poll finds nothing — a checkpoint write
-      // failure is logged but never allowed to stop the poll loop.
-      this.lastPolledAt = new Date();
-      await this.persistCheckpoint();
-    }
+    });
   }
 
   // ----------------------------------------------------------

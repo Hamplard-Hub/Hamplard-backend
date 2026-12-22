@@ -1,4 +1,4 @@
-import { Injectable, Logger, BadRequestException } from '@nestjs/common';
+import { Injectable, Logger, BadRequestException, OnModuleDestroy } from '@nestjs/common';
 import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Queue, Job } from 'bullmq';
 import * as ffmpeg from 'fluent-ffmpeg';
@@ -60,7 +60,7 @@ export class VideoTranscodeService {
 }
 
 @Processor(TRANSCODE_QUEUE)
-export class VideoTranscodeProcessor extends WorkerHost {
+export class VideoTranscodeProcessor extends WorkerHost implements OnModuleDestroy {
   private readonly logger = new Logger(VideoTranscodeProcessor.name);
   private readonly uploadDir: string;
 
@@ -121,5 +121,11 @@ export class VideoTranscodeProcessor extends WorkerHost {
     this.logger.log(`Completed transcode job ${job.id}`);
     
     return outputUrls;
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    this.logger.log('Closing video transcode worker');
+    await this.worker.close();
+    this.logger.log('Video transcode worker closed');
   }
 }

@@ -33,7 +33,14 @@ export class CacheService implements OnModuleDestroy {
   }
 
   async onModuleDestroy() {
-    await this.redis.quit().catch(() => undefined);
+    this.logger.log('Closing Redis connection');
+    try {
+      await this.redis.quit();
+      this.logger.log('Redis connection closed');
+    } catch (error) {
+      this.logger.error('Failed to close Redis connection', error);
+      throw error;
+    }
   }
 
   /**

@@ -10,6 +10,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { QuizAttemptsService, QuizAttemptResult } from './quiz-attempts.service';
 import { StartQuizSessionDto, SubmitSessionAnswersDto } from './dto/quiz-sessions.dto';
+import { ShutdownAwareCron } from '../../common/shutdown/shutdown-aware-cron';
 
 export enum QuizSessionStatus {
   IN_PROGRESS = 'IN_PROGRESS',
@@ -44,14 +45,16 @@ export interface QuizSessionStatusResponse {
 }
 
 @Injectable()
-export class QuizSessionsService {
+export class QuizSessionsService extends ShutdownAwareCron {
   private readonly logger = new Logger(QuizSessionsService.name);
   private readonly sessions = new Map<string, QuizSessionData>();
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly quizAttemptsService: QuizAttemptsService,
-  ) {}
+  ) {
+    super();
+  }
 
   /**
    * Starts a timed quiz session for a student.
@@ -214,16 +217,19 @@ export class QuizSessionsService {
    */
   @Cron(CronExpression.EVERY_MINUTE)
   async handleAutoSubmitOnTimeout(): Promise<void> {
-    const now = new Date();
-    for (const [sessionId, session] of this.sessions.entries()) {
-      if (session.status === QuizSessionStatus.IN_PROGRESS && now >= session.expiresAt) {
-        try {
-          await this.autoSubmitSession(sessionId, session.userId);
-        } catch (error) {
-          this.logger.error(`Failed to auto-submit expired session ${sessionId}`, error);
+    await this.runCron('expired quiz session submissions', async () => {
+      const now = new Date();
+      for (const [sessionId, session] of this.sessions.entries()) {
+        if (this.isShuttingDown) break;
+        if (session.status === QuizSessionStatus.IN_PROGRESS && now >= session.expiresAt) {
+          try {
+            await this.autoSubmitSession(sessionId, session.userId);
+          } catch (error) {
+            this.logger.error(`Failed to auto-submit expired session ${sessionId}`, error);
+          }
         }
       }
-    }
+    });
   }
 
   private checkAndUpdateExpiration(session: QuizSessionData): void {
