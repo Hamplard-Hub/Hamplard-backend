@@ -1,6 +1,7 @@
 import { IsEnum, IsNumber, IsOptional, IsString, Min } from 'class-validator';
 import { Type } from 'class-transformer';
 import { AuditAction, AuditTargetType } from '@prisma/client';
+import { CursorField } from '../../../common/dto/cursor-pagination.dto';
 
 export class QueryAuditLogDto {
   @IsOptional()
@@ -38,4 +39,7 @@ export class QueryAuditLogDto {
   @IsNumber()
   @Min(1)
   limit?: number;
+
+  @CursorField()
+  cursor?: string;
 }

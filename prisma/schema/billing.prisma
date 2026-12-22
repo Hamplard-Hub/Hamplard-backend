@@ -1,0 +1,553 @@
+// prisma/schema/billing.prisma
+// Billing — enrollments, checkout, payments, payouts, refunds, disputes, coupons, bundles, invoices, referrals, tax and on-chain events
+
+// ============================================================
+// ENUMS
+// ============================================================
+
+enum EnrollmentStatus {
+  ACTIVE        // enrolled and learning
+  COMPLETED     // finished all lessons
+  REFUNDED      // refunded (edge case)
+}
+
+enum RefundStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  PROCESSED
+}
+
+enum DiscountType {
+  PERCENTAGE
+  FIXED
+}
+
+enum DisputeStatus {
+  OPEN
+  UNDER_REVIEW
+  RESOLVED
+  REJECTED
+  CLOSED
+}
+
+enum DisputeReferenceType {
+  ENROLLMENT
+  PAYMENT
+}
+
+enum PayoutStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum PayoutFrequency {
+  WEEKLY
+  BIWEEKLY
+  MONTHLY
+}
+
+enum FraudRiskLevel {
+  LOW       // score 0-39   — no action
+  MEDIUM    // score 40-69  — no action (internal logging only)
+  HIGH      // score 70-89  — enrollment flagged, proceeds normally
+  CRITICAL  // score 90-100 — enrollment blocked (automatic hold)
+}
+
+enum FraudFlagStatus {
+  OPEN      // flagged, awaiting admin review
+  HELD      // enrollment blocked by automatic hold
+  CLEARED   // admin reviewed — no fraud found
+  CONFIRMED // admin confirmed fraud — enrollment voided
+}
+
+enum ReferralStatus {
+  SIGNED_UP      // referred user registered with a valid code
+  CONVERTED      // referred user completed first enrollment
+}
+
+enum ReferralRewardStatus {
+  PENDING        // awaiting conversion before issuance
+  ISSUED         // discount available for use
+  REDEEMED       // applied to an enrollment
+  EXPIRED
+  CANCELLED
+}
+
+enum ReferralRewardKind {
+  REFERRER       // reward for the student who shared the code
+  REFEREE        // welcome discount for the new user
+}
+
+// ============================================================
+// MODELS
+// ============================================================
+
+model Enrollment {
+  id              String           @id @default(uuid())
+  studentId       String
+  courseId        String
+  amountPaid      Decimal          // USDC paid
+  platformFeePercent Int           @default(20) // Fee snapshot at enrollment time
+  // Pricing snapshot captured when the enrollment is verified (#332/#333/#334) so
+  // reports and payouts never change retroactively with course edits.
+  listPrice         Decimal?       // course list price at purchase
+  platformFeeAmount Decimal?       // platform fee in USDC at purchase
+  discountAmount    Decimal        @default(0) // listPrice - (amountPaid - taxAmount), never negative
+  discountSource    String?        // COUPON | REFERRAL | BUNDLE | null
+  txHash            String?        // on-chain enrollment tx
+  status            EnrollmentStatus @default(ACTIVE)
+  progressPercent   Int            @default(0)  // 0-100
+  completedAt       DateTime?
+  enrolledAt        DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+  couponDiscount    Decimal        @default(0)
+  referralDiscount  Decimal        @default(0)
+  taxRegion         String?
+  taxRatePercent    Decimal?
+  taxAmount         Decimal        @default(0) // tax portion of amountPaid
+  couponId          String?
+  referralRewardId  String?
+  checkoutQuoteId   String?        @unique
+
+  // Relations
+  student        User                 @relation(fields: [studentId], references: [id])
+  course         Course               @relation(fields: [courseId], references: [id])
+  lessonProgress LessonProgress[]
+  refunds        Refund[]
+  invoice        Invoice?
+  fraudFlag      EnrollmentFraudFlag?
+  dripUnlocks    EnrollmentLessonUnlock[]
+
+  @@unique([studentId, courseId])
+  // Drip re-sync and enrolled-viewer checks filter a course's enrollments
+  // by status (`WHERE courseId = ? AND status [IN] ...`).
+  @@index([courseId, status])
+  // "My courses" lists a student's enrollments newest first.
+  @@index([studentId, enrolledAt])
+  @@map("enrollments")
+}
+
+// Issue #333: Server-priced, HMAC-signed, short-lived checkout quote.
+// Created by POST /checkout/quote and consumed exactly once when the
+// enrollment is registered — the on-chain amount must equal `total`.
+model CheckoutQuote {
+  id               String    @id @default(uuid())
+  studentId        String
+  courseId         String
+  currency         String    @default("USDC")
+  listPrice        Decimal
+  couponId         String?
+  couponCode       String?
+  couponDiscount   Decimal   @default(0)
+  referralRewardId String?
+  referralDiscount Decimal   @default(0)
+  subtotal         Decimal   // listPrice - discounts
+  taxRegion        String
+  taxRatePercent   Decimal
+  taxAmount        Decimal
+  total            Decimal   // amount the student must pay on-chain
+  signature        String    // HMAC over the priced fields — detects tampering
+  expiresAt        DateTime
+  consumedAt       DateTime?
+  enrollmentId     String?   @unique
+  createdAt        DateTime  @default(now())
+
+  // Enrollment looks up the caller's live quotes for a course.
+  @@index([studentId, courseId])
+  @@index([expiresAt])
+  @@map("checkout_quotes")
+}
+
+// Issue #240: Payment receipt — one per on-chain transaction.
+// Prevents txHash reuse and ensures consistent amountPaid across all enrollments.
+model Payment {
+  id               String             @id @default(uuid())
+  txHash           String             @unique
+  studentId        String
+  amountPaid       Decimal            // USDC verified from on-chain transaction
+  paymentType      String             @default("ENROLLMENT") // ENROLLMENT | BUNDLE | REFUND
+  verifiedAt       DateTime           @default(now())
+  createdAt        DateTime           @default(now())
+
+  // Relations
+  student         User                @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@index([studentId])
+  @@index([txHash])
+  @@map("payments")
+}
+
+model ChainEvent {
+  id         String   @id @default(uuid())
+  courseId   String?
+  eventName  String
+  ledger     Int
+  txHash     String
+  eventIndex Int      @default(0)
+  eventId    String   @unique
+  payload    Json
+  processed  Boolean  @default(false)
+  processedAt DateTime?
+  handlerError String?
+  attemptCount Int      @default(0)
+  retryAt     DateTime?
+  createdAt  DateTime @default(now())
+
+  // Relations
+  course Course? @relation(fields: [courseId], references: [id])
+
+  @@index([courseId])
+  @@index([eventName])
+  @@index([processed])
+  @@index([processed, retryAt, attemptCount])
+  // Event replay / reconciliation scans events by ledger range.
+  @@index([ledger])
+  @@unique([txHash, eventIndex])
+  @@map("chain_events")
+}
+
+/// Durable checkpoint for the Stellar event poller (EventsService).
+/// A single row (keyed by `key`) records the next ledger to scan and, while
+/// processing a page, the exact last event processed within that range.
+model EventPollerCheckpoint {
+  id                       String    @id @default(uuid())
+  key                      String    @unique
+  lastProcessedLedger      Int       @default(0)
+  lastProcessedCursor      String?
+  lastPolledAt             DateTime?
+  lastWriteError           String?
+  consecutiveWriteFailures Int       @default(0)
+  createdAt                DateTime  @default(now())
+  updatedAt                DateTime  @updatedAt
+
+  @@map("event_poller_checkpoints")
+}
+
+model PayoutSchedule {
+  id                String          @id @default(uuid())
+  instructorId      String          @unique
+  frequency         PayoutFrequency @default(MONTHLY)
+  minimumThreshold  Decimal         @default(10) // minimum USDC to trigger payout
+  stellarAddress    String          // payout destination address
+  isActive          Boolean         @default(true)
+  nextPayoutDate    DateTime
+  lastPayoutDate    DateTime?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  // Relations
+  instructor User     @relation("PayoutSchedule", fields: [instructorId], references: [id])
+  payouts    Payout[]
+
+  @@map("payout_schedules")
+}
+
+model Payout {
+  id               String          @id @default(uuid())
+  scheduleId       String?
+  instructorId     String
+  amount           Decimal         // USDC amount
+  currency         String          @default("USDC")
+  status           PayoutStatus    @default(PENDING)
+  txHash           String?         // on-chain payout tx
+  periodStart      DateTime?
+  periodEnd        DateTime?
+  notes            String?
+  processedAt      DateTime?
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+
+  // Relations
+  schedule    PayoutSchedule? @relation(fields: [scheduleId], references: [id])
+  instructor  User            @relation("Payouts", fields: [instructorId], references: [id])
+
+  @@index([instructorId])
+  @@index([status])
+  @@map("payouts")
+}
+
+model Coupon {
+  id              String       @id @default(uuid())
+  code            String       @unique
+  discountType    DiscountType
+  discountValue   Decimal      // percentage (0-100) or fixed USDC amount
+  maxRedemptions  Int?         // null = unlimited
+  redeemedCount   Int          @default(0)
+  minOrderAmount  Decimal?     // minimum cart total to apply coupon
+  expiresAt       DateTime?    // null = never expires
+  isActive        Boolean      @default(true)
+  createdById     String       // User (ADMIN or INSTRUCTOR) who created it
+  courseId        String?      // null = platform-wide, set = specific course only
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  // Relations
+  createdBy   User          @relation("CouponCreator", fields: [createdById], references: [id])
+  course      Course?       @relation(fields: [courseId], references: [id])
+  redemptions CouponRedemption[]
+
+  @@map("coupons")
+}
+
+model CouponRedemption {
+  id        String   @id @default(uuid())
+  couponId  String
+  userId    String
+  courseId  String
+  discount  Decimal  // actual discount amount applied
+  redeemedAt DateTime @default(now())
+
+  // Relations
+  coupon Coupon @relation(fields: [couponId], references: [id])
+  user   User   @relation("CouponRedemptions", fields: [userId], references: [id])
+
+  @@unique([couponId, userId, courseId])
+  // Redemption history: `WHERE couponId = ? ORDER BY redeemedAt DESC`.
+  @@index([couponId, redeemedAt])
+  @@map("coupon_redemptions")
+}
+
+model Dispute {
+  id             String               @id @default(uuid())
+  filedById      String               // student who filed
+  referenceType  DisputeReferenceType
+  referenceId    String               // enrollmentId or payment txHash
+  subject        String
+  description    String
+  status         DisputeStatus        @default(OPEN)
+  adminNotes     String?
+  resolvedById   String?              // admin who resolved
+  resolvedAt     DateTime?
+  createdAt      DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
+
+  // Relations
+  filedBy    User  @relation("DisputesFiled", fields: [filedById], references: [id])
+  resolvedBy User? @relation("DisputesResolved", fields: [resolvedById], references: [id])
+
+  @@index([filedById])
+  @@index([status])
+  @@map("disputes")
+}
+
+model EnrollmentFraudFlag {
+  id                String          @id @default(uuid())
+  enrollmentId      String?         @unique
+  studentId         String
+  blockedCourseId   String?
+  blockedAmountPaid Decimal?
+  riskScore         Int             // computed 0–100
+  riskLevel         FraudRiskLevel
+  reasons           Json            // string[] of triggered rule names
+  status            FraudFlagStatus @default(OPEN)
+  reviewedById      String?
+  reviewNotes       String?
+  reviewedAt        DateTime?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  // Relations
+  enrollment Enrollment? @relation(fields: [enrollmentId], references: [id])
+  student    User        @relation("StudentFraudFlags", fields: [studentId], references: [id])
+  reviewedBy User?       @relation("FraudReviewedBy", fields: [reviewedById], references: [id])
+
+  @@index([studentId])
+  @@index([status])
+  @@index([riskLevel])
+  @@map("enrollment_fraud_flags")
+}
+
+model Refund {
+  id              String       @id @default(uuid())
+  enrollmentId    String
+  studentId       String
+  reason          String
+  requestedAmount Decimal      // USDC requested by the student
+  approvedAmount  Decimal?     // USDC approved by the admin (may be partial)
+  isPartial       Boolean      @default(false)
+  status          RefundStatus @default(PENDING)
+  adminNote       String?
+  reviewedById    String?
+  reviewedAt      DateTime?
+  txHash          String?      // on-chain refund transaction, set once processed
+  processedAt     DateTime?
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  // Relations
+  enrollment Enrollment @relation(fields: [enrollmentId], references: [id])
+  student    User       @relation(fields: [studentId], references: [id])
+  reviewedBy User?      @relation("RefundReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+
+  @@index([enrollmentId])
+  @@index([studentId])
+  @@index([status])
+  // Duplicate-request guard: `WHERE enrollmentId = ? AND status IN (...)`.
+  @@index([enrollmentId, status])
+  @@index([reviewedById])
+  @@map("refunds")
+}
+
+model Bundle {
+  id                String   @id @default(uuid())
+  instructorAddress String
+  title             String
+  description       String?
+  price             Decimal  // USDC, discounted vs sum of individual course prices
+  thumbnailUrl      String?
+  isActive          Boolean  @default(true)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  // Relations
+  instructor  User               @relation("InstructorBundles", fields: [instructorAddress], references: [stellarAddress])
+  courses     BundleCourse[]
+  enrollments BundleEnrollment[]
+
+  @@index([instructorAddress])
+  @@map("bundles")
+}
+
+model BundleCourse {
+  id       String @id @default(uuid())
+  bundleId String
+  courseId String
+
+  // Relations
+  bundle Bundle @relation(fields: [bundleId], references: [id])
+  course Course @relation(fields: [courseId], references: [id])
+
+  @@unique([bundleId, courseId])
+  @@map("bundle_courses")
+}
+
+model BundleEnrollment {
+  id         String   @id @default(uuid())
+  bundleId   String
+  studentId  String
+  amountPaid Decimal  // USDC
+  txHash     String?  @unique // on-chain bundle purchase tx — unique per issue #240
+  enrolledAt DateTime @default(now())
+
+  // Relations
+  bundle  Bundle @relation(fields: [bundleId], references: [id])
+  student User   @relation(fields: [studentId], references: [id])
+
+  @@unique([bundleId, studentId])
+  @@map("bundle_enrollments")
+}
+
+model Invoice {
+  id            String   @id @default(uuid())
+  invoiceNumber Int      @unique @default(autoincrement())
+  enrollmentId  String   @unique
+  studentId     String
+  courseId      String
+  amount        Decimal  // USDC amount invoiced
+  txHash        String?
+  emailSent     Boolean  @default(false)
+  issuedAt      DateTime @default(now())
+
+  // Relations
+  enrollment Enrollment @relation(fields: [enrollmentId], references: [id])
+  student    User       @relation(fields: [studentId], references: [id])
+  course     Course     @relation(fields: [courseId], references: [id])
+
+  // "My invoices": `WHERE studentId = ? ORDER BY issuedAt DESC`.
+  @@index([studentId, issuedAt])
+  @@map("invoices")
+}
+
+model ReferralCode {
+  id               String   @id @default(uuid())
+  userId           String   @unique
+  code             String   @unique
+  isActive         Boolean  @default(true)
+  totalSignups     Int      @default(0)
+  totalConversions Int      @default(0)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  // Relations
+  user      User       @relation(fields: [userId], references: [id])
+  referrals Referral[]
+
+  @@map("referral_codes")
+}
+
+model Referral {
+  id             String         @id @default(uuid())
+  referralCodeId String
+  referrerId     String
+  referredUserId String         @unique
+  status         ReferralStatus @default(SIGNED_UP)
+  signedUpAt     DateTime       @default(now())
+  convertedAt    DateTime?
+  enrollmentId   String?        @unique
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  // Relations
+  referralCode ReferralCode     @relation(fields: [referralCodeId], references: [id])
+  referrer     User             @relation("ReferralsMade", fields: [referrerId], references: [id])
+  referredUser User             @relation("ReferredBy", fields: [referredUserId], references: [id])
+  rewards      ReferralReward[]
+
+  @@index([referrerId])
+  @@index([status])
+  @@map("referrals")
+}
+
+model ReferralReward {
+  id            String               @id @default(uuid())
+  referralId    String
+  beneficiaryId String
+  kind          ReferralRewardKind
+  discountType  DiscountType         @default(PERCENTAGE)
+  discountValue Decimal
+  status        ReferralRewardStatus @default(PENDING)
+  enrollmentId  String?
+  issuedAt      DateTime?
+  redeemedAt    DateTime?
+  expiresAt     DateTime?
+  createdAt     DateTime             @default(now())
+  updatedAt     DateTime             @updatedAt
+
+  // Relations
+  referral    Referral @relation(fields: [referralId], references: [id])
+  beneficiary User     @relation("ReferralRewards", fields: [beneficiaryId], references: [id])
+
+  @@index([beneficiaryId, status])
+  @@index([referralId])
+  @@map("referral_rewards")
+}
+
+// Singleton row (id = "default") holding the admin-configured referral
+// reward issuance rules. When no row exists, services fall back to the
+// REFERRAL_* .env defaults so existing deployments keep working.
+model ReferralRewardRule {
+  id                     String   @id @default("default")
+  referrerDiscountPercent Float   @default(10)
+  refereeDiscountPercent  Float   @default(10)
+  rewardExpiryDays       Int     @default(90)
+  maxRewardsPerReferrer  Int     @default(50)
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+
+  @@map("referral_reward_rules")
+}
+
+model TaxRate {
+  id          String   @id @default(uuid())
+  region      String   @unique // ISO country code, "EU", or "DEFAULT" (fallback)
+  ratePercent Decimal  @db.Decimal(5, 2)
+  description String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("tax_rates")
+}

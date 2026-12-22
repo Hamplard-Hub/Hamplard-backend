@@ -68,6 +68,9 @@ const RULES = {
 // Service
 // ---------------------------------------------------------------------------
 
+/** Most recent flags listed in a student's risk profile (issue #592). */
+const MAX_PROFILE_FLAGS = 100;
+
 @Injectable()
 export class FraudDetectionService {
   private readonly logger = new Logger(FraudDetectionService.name);
@@ -300,10 +303,11 @@ export class FraudDetectionService {
    * Useful for admin user-profile pages.
    */
   async getStudentRiskProfile(studentId: string) {
-    const [flags, confirmedCount, heldCount] = await this.prisma.$transaction([
+    const [flags, confirmedCount, heldCount, totalFlags, scoreAgg] = await this.prisma.$transaction([
       this.prisma.enrollmentFraudFlag.findMany({
         where: { studentId },
         orderBy: { createdAt: 'desc' },
+        take: MAX_PROFILE_FLAGS,
         select: {
           id:        true,
           riskScore: true,
@@ -319,15 +323,20 @@ export class FraudDetectionService {
       this.prisma.enrollmentFraudFlag.count({
         where: { studentId, status: FraudFlagStatus.HELD },
       }),
+      // Totals come from the database so they stay correct when the listed
+      // flags are capped (issue #592).
+      this.prisma.enrollmentFraudFlag.count({ where: { studentId } }),
+      this.prisma.enrollmentFraudFlag.aggregate({
+        where: { studentId },
+        _max: { riskScore: true },
+      }),
     ]);
 
-    const maxScore = flags.length
-      ? Math.max(...flags.map((f) => f.riskScore))
-      : 0;
+    const maxScore = scoreAgg._max.riskScore ?? 0;
 
     return {
       studentId,
-      totalFlags:     flags.length,
+      totalFlags,
       confirmedFraud: confirmedCount,
       heldCount,
       maxRiskScore:   maxScore,

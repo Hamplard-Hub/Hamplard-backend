@@ -1,0 +1,152 @@
+// prisma/schema/notifications.prisma
+// Notifications — in-app, push, digest and SMS
+
+// ============================================================
+// ENUMS
+// ============================================================
+
+enum NotificationType {
+  COURSE_APPROVED
+  COURSE_REJECTED
+  COURSE_PRICE_DROP
+  ENROLLMENT_CONFIRMED
+  LESSON_UNLOCKED
+  ASSIGNMENT_SUBMITTED
+  ASSIGNMENT_APPROVED
+  ASSIGNMENT_REJECTED
+  COURSE_COMPLETED
+  CERTIFICATE_ISSUED
+  CERTIFICATE_REVOKED
+  NEW_ENROLLMENT        // for instructors
+  PAYMENT_RECEIVED      // for instructors
+  LIVE_SESSION_REMINDER // for scheduled live sessions
+  DISPUTE_FILED
+  DISPUTE_RESOLVED
+  KYC_SUBMITTED         // for admins
+  KYC_APPROVED
+  KYC_REJECTED
+  KYC_REVOKED
+  PAYOUT_PROCESSED
+  PAYOUT_SCHEDULED
+  REFUND_REQUESTED
+  REFUND_APPROVED
+  REFUND_REJECTED
+  REFUND_PROCESSED
+  REFERRAL_REWARD_ISSUED
+  COURSE_INTEREST_REMINDER
+  COURSE_ANNOUNCEMENT   // instructor announcement to enrolled students
+  COURSE_SUBMITTED_FOR_REVIEW // for admins
+}
+
+enum SmsStatus {
+  PENDING
+  SENT
+  DELIVERED
+  FAILED
+}
+
+enum SmsTemplateKey {
+  ACCOUNT_VERIFICATION
+  ENROLLMENT_CONFIRMED
+  PAYMENT_RECEIVED
+  PASSWORD_RESET
+  GENERIC_ALERT
+}
+
+// ============================================================
+// MODELS
+// ============================================================
+
+model Notification {
+  id        String           @id @default(uuid())
+  userId    String
+  type      NotificationType
+  title     String
+  message   String
+  data      Json?
+  read      Boolean          @default(false)
+  emailSent Boolean          @default(false)
+  // Set when the notification was delivered as an individual email by
+  // notifyUser(), so the daily digest skips it and avoids duplicates (#455).
+  emailedAt DateTime?
+  createdAt DateTime         @default(now())
+
+  // Relations
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId])
+  @@index([read])
+  // Inbox list (`WHERE userId = ? [AND read = ?] ORDER BY createdAt DESC`),
+  // unread badge count and mark-all-read all lead with (userId, read).
+  @@index([userId, read, createdAt])
+  @@map("notifications")
+}
+
+model NotificationDeviceToken {
+  id        String   @id @default(uuid())
+  userId    String
+  token     String   @unique
+  platform  String?  @default("mobile")
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId])
+  @@index([isActive])
+  @@map("notification_device_tokens")
+}
+
+model NotificationPreference {
+  id        String           @id @default(uuid())
+  userId    String
+  type      NotificationType
+  email     Boolean          @default(true)
+  push      Boolean          @default(true)
+  inApp     Boolean          @default(true)
+  createdAt DateTime         @default(now())
+  updatedAt DateTime         @updatedAt
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@unique([userId, type])
+  @@index([userId])
+  @@map("notification_preferences")
+}
+
+model NotificationDigestPreference {
+  id            String   @id @default(uuid())
+  userId        String   @unique
+  emailEnabled  Boolean  @default(true)
+  lastDigestAt  DateTime?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@map("notification_digest_preferences")
+}
+
+model SmsMessage {
+  id                String          @id @default(uuid())
+  userId            String?
+  phoneNumber       String          // normalized E.164
+  countryCode       String
+  templateKey       SmsTemplateKey?
+  message           String
+  status            SmsStatus       @default(PENDING)
+  providerMessageId String?         @unique
+  failureReason     String?
+  sentAt            DateTime?
+  deliveredAt       DateTime?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  // Relations
+  user User? @relation(fields: [userId], references: [id])
+
+  @@index([userId])
+  @@index([status])
+  @@map("sms_messages")
+}

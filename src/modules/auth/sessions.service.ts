@@ -29,6 +29,9 @@ function parseDeviceLabel(userAgent?: string): string | undefined {
   return `${browser} on ${os}`;
 }
 
+/** Most active sessions listed per user (issue #592), most recently used first. */
+const MAX_LISTED_SESSIONS = 100;
+
 @Injectable()
 export class SessionsService {
   constructor(private readonly prisma: PrismaService) {}
@@ -75,6 +78,7 @@ export class SessionsService {
     const sessions = await this.prisma.session.findMany({
       where: { userId, revokedAt: null },
       orderBy: { lastActiveAt: 'desc' },
+      take: MAX_LISTED_SESSIONS,
     });
 
     return sessions.map((s) => ({
@@ -120,7 +124,10 @@ export class SessionsService {
     const where: any = { userId, revokedAt: null };
     if (currentJti) where.jti = { not: currentJti };
 
-    // Find sessions to revoke along with their familyIds
+    // Find sessions to revoke along with their familyIds. Must see every
+    // matching session (not a page) so each refresh family is revoked; scoped
+    // to one user's active sessions and selects two columns.
+    // eslint-disable-next-line no-restricted-syntax -- bounded: one user's active sessions, all must be revoked
     const sessionsToRevoke = await this.prisma.session.findMany({
       where,
       select: { id: true, familyId: true },

@@ -1,0 +1,27 @@
+// prisma/schema/schema.prisma
+// Hamplard — Database schema (generator + datasource)
+//
+// The schema is split by domain using Prisma's multi-file schema
+// (`prismaSchemaFolder`, issue #594). Every *.prisma file in this folder is
+// part of one schema; models can reference each other across files.
+// Run: npx prisma migrate dev --name <change>
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["prismaSchemaFolder"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ------------------------------------------------------------
+// INDEXING CONVENTIONS (issue #341)
+// Hot queries that filter on several columns get a composite @@index whose
+// column order follows the query: equality columns first, then the range /
+// ORDER BY column (e.g. notifications `(userId, read, createdAt)`). A
+// composite index also serves queries on its leading column(s), so a
+// separate single-column index on that prefix is only kept where it already
+// existed. Each composite index carries a comment naming the query it backs.
+// ------------------------------------------------------------

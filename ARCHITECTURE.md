@@ -92,7 +92,7 @@ src/common/prisma/
   └── prisma.service.ts    // Database connection pool
 ```
 
-**Prisma Schema** (`prisma/schema.prisma`):
+**Prisma Schema** (`prisma/schema/*.prisma`, split by domain):
 - 50+ models covering courses, enrollments, certificates, etc.
 - Complex relationships with cascading deletes
 - Full-text search integration with MeiliSearch
@@ -1094,6 +1094,6 @@ Hamplard's backend implements a **hybrid blockchain architecture** that balances
 
 **Related Documentation:**
 - `README.md` - API endpoints and setup instructions
-- `prisma/schema.prisma` - Full database schema
+- `prisma/schema/` - Full database schema, one file per domain
 - `TESTING_GUIDE.md` - Testing strategy and test data
 - `IMPLEMENTATION_NOTES.md` - Feature implementation details

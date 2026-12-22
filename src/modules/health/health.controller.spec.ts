@@ -26,6 +26,7 @@ describe('HealthController (Issue #80 — checkpoint via health endpoint)', () =
     consecutiveWriteFailures: 0,
     lastWriteError: null,
     healthy: true,
+    decoding: { unknownEvents: 0, decodeFailures: 0, byEvent: {} },
   };
 
   const mockEvents = { getCheckpointStatus: jest.fn() };

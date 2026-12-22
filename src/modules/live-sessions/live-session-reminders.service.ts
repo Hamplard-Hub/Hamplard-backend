@@ -5,6 +5,9 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { CronMonitorService } from '../cron-monitor/cron-monitor.service';
 import { LiveSessionStatus, NotificationType } from '@prisma/client';
 
+/** Sessions reminded per cron run; the rest are handled by the next run (issue #592). */
+const REMINDER_BATCH_SIZE = 50;
+
 @Injectable()
 export class LiveSessionRemindersService {
   private readonly logger = new Logger(LiveSessionRemindersService.name);
@@ -37,6 +40,10 @@ export class LiveSessionRemindersService {
             lte: reminderWindowEnd,
           },
         },
+        // Process in batches; sessions left over keep reminderSent=false and
+        // are picked up by the next 5-minute run (issue #592).
+        orderBy: { scheduledAt: 'asc' },
+        take: REMINDER_BATCH_SIZE,
         include: {
           course: {
             include: {

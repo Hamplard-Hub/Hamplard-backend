@@ -1,6 +1,7 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { IsBoolean, IsOptional } from 'class-validator';
 import { PaginationQueryDto } from '../../../common/dto/pagination.dto';
+import { CursorField } from '../../../common/dto/cursor-pagination.dto';
 import { ToOptionalBool } from '../../../common/pipes/parse-optional-bool';
 
 export class QueryNotificationsDto extends PaginationQueryDto {
@@ -9,4 +10,7 @@ export class QueryNotificationsDto extends PaginationQueryDto {
   @ToOptionalBool()
   @IsBoolean()
   unreadOnly?: boolean;
+
+  @CursorField()
+  cursor?: string;
 }

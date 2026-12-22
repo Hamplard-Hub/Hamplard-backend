@@ -22,6 +22,9 @@ export interface CourseActor {
   role: UserRole;
 }
 
+/** Wishlist entries notified per batch on a price drop (issue #592). */
+const PRICE_DROP_NOTIFY_BATCH_SIZE = 500;
+
 @Injectable()
 export class CoursesService {
   private readonly logger = new Logger(CoursesService.name);
@@ -53,22 +56,32 @@ export class CoursesService {
   ): Promise<void> {
     if (currentPrice >= previousPrice) return;
 
-    const wishlistItems = await this.prisma.wishlistItem.findMany({
-      where: { courseId },
-      select: { studentId: true },
-    });
+    // Walk the wishlist in id-ordered batches so a popular course never loads
+    // every wishlister (and fires every notification) at once.
+    let lastId: string | undefined;
+    for (;;) {
+      const wishlistItems = await this.prisma.wishlistItem.findMany({
+        where: { courseId, ...(lastId ? { id: { gt: lastId } } : {}) },
+        select: { id: true, studentId: true },
+        orderBy: { id: 'asc' },
+        take: PRICE_DROP_NOTIFY_BATCH_SIZE,
+      });
 
-    await Promise.all(
-      wishlistItems.map(({ studentId }) =>
-        this.notifications.notifyUser(
-          studentId,
-          NotificationType.COURSE_PRICE_DROP,
-          'A wishlisted course is now cheaper',
-          `The price of "${courseTitle}" dropped from ${previousPrice} to ${currentPrice}.`,
-          { courseId, previousPrice, currentPrice },
+      await Promise.all(
+        wishlistItems.map(({ studentId }) =>
+          this.notifications.notifyUser(
+            studentId,
+            NotificationType.COURSE_PRICE_DROP,
+            'A wishlisted course is now cheaper',
+            `The price of "${courseTitle}" dropped from ${previousPrice} to ${currentPrice}.`,
+            { courseId, previousPrice, currentPrice },
+          ),
         ),
-      ),
-    );
+      );
+
+      if (wishlistItems.length < PRICE_DROP_NOTIFY_BATCH_SIZE) break;
+      lastId = wishlistItems[wishlistItems.length - 1].id;
+    }
   }
 
   /**
@@ -765,6 +778,9 @@ export class CoursesService {
    */
   async getPrerequisites(courseId: string) {
     await this.findOne(courseId);
+    // Prerequisites are set through PUT /courses/:id/prerequisites, whose DTO
+    // caps the list; scoped to a single course.
+    // eslint-disable-next-line no-restricted-syntax -- bounded: one course's prerequisite list
     const rows = await this.prisma.coursePrerequisite.findMany({
       where: { courseId },
       orderBy: { prerequisiteId: 'asc' },

@@ -27,6 +27,13 @@ export interface ReferralRewardRules {
   maxRewardsPerReferrer: number;
 }
 
+/**
+ * Upper bound on rewards returned by GET /referrals/rewards (issue #592).
+ * Issuance is already capped per referrer (`maxRewardsPerReferrer`), so this
+ * only guards against runaway data, newest rewards first.
+ */
+const MAX_LISTED_REWARDS = 200;
+
 @Injectable()
 export class ReferralsService {
   private readonly logger = new Logger(ReferralsService.name);
@@ -362,14 +369,37 @@ export class ReferralsService {
     const referralCode = await this.getOrCreateCode(userId);
     const rules = await this.getRewardRules();
 
-    const [signups, conversions, rewards, recentReferrals] = await Promise.all([
+    // Reward totals are counted in the database rather than by loading every
+    // reward row for the user (issue #592).
+    const now = new Date();
+    const [
+      signups,
+      conversions,
+      issuedCount,
+      redeemedCount,
+      pendingCount,
+      availableCount,
+      recentReferrals,
+    ] = await Promise.all([
       this.prisma.referral.count({ where: { referrerId: userId } }),
       this.prisma.referral.count({
         where: { referrerId: userId, status: ReferralStatus.CONVERTED },
       }),
-      this.prisma.referralReward.findMany({
-        where: { beneficiaryId: userId },
-        orderBy: { createdAt: 'desc' },
+      this.prisma.referralReward.count({
+        where: { beneficiaryId: userId, status: ReferralRewardStatus.ISSUED },
+      }),
+      this.prisma.referralReward.count({
+        where: { beneficiaryId: userId, status: ReferralRewardStatus.REDEEMED },
+      }),
+      this.prisma.referralReward.count({
+        where: { beneficiaryId: userId, status: ReferralRewardStatus.PENDING },
+      }),
+      this.prisma.referralReward.count({
+        where: {
+          beneficiaryId: userId,
+          status: ReferralRewardStatus.ISSUED,
+          OR: [{ expiresAt: null }, { expiresAt: { gte: now } }],
+        },
       }),
       this.prisma.referral.findMany({
         where: { referrerId: userId },
@@ -382,10 +412,6 @@ export class ReferralsService {
       }),
     ]);
 
-    const issuedRewards = rewards.filter((r) => r.status === ReferralRewardStatus.ISSUED);
-    const redeemedRewards = rewards.filter((r) => r.status === ReferralRewardStatus.REDEEMED);
-    const pendingRewards = rewards.filter((r) => r.status === ReferralRewardStatus.PENDING);
-
     const conversionRate = signups > 0 ? Number(((conversions / signups) * 100).toFixed(2)) : 0;
 
     return {
@@ -395,10 +421,10 @@ export class ReferralsService {
         signups,
         conversions,
         conversionRate,
-        rewardsIssued: issuedRewards.length + redeemedRewards.length,
-        rewardsRedeemed: redeemedRewards.length,
-        rewardsAvailable: issuedRewards.filter((r) => !this.isExpired(r.expiresAt)).length,
-        rewardsPending: pendingRewards.length,
+        rewardsIssued: issuedCount + redeemedCount,
+        rewardsRedeemed: redeemedCount,
+        rewardsAvailable: availableCount,
+        rewardsPending: pendingCount,
       },
       rewardRules: rules,
       recentReferrals: recentReferrals.map((r) => ({
@@ -438,6 +464,7 @@ export class ReferralsService {
         },
       },
       orderBy: { createdAt: 'desc' },
+      take: MAX_LISTED_REWARDS,
     });
 
     return rewards.map((r) => ({

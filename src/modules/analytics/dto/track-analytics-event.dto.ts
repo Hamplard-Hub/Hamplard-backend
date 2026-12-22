@@ -1,4 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { CursorField } from '../../../common/dto/cursor-pagination.dto';
 import {
   ArrayMaxSize,
   ArrayMinSize,
@@ -119,4 +120,7 @@ export class QueryAnalyticsEventsDto {
   @IsOptional()
   @Type(() => Number)
   limit?: number;
+
+  @CursorField()
+  cursor?: string;
 }

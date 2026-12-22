@@ -297,6 +297,7 @@ describe('LiveSessionsService', () => {
             status: { not: EnrollmentStatus.REFUNDED },
           },
           select: { courseId: true },
+          take: 1,
         });
       });
 

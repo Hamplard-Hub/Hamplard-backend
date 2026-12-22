@@ -181,7 +181,7 @@ hamplard-backend/
 ├── README.md
 │
 ├── prisma/
-│   └── schema.prisma              ← Full schema (13 models)
+│   └── schema/                    ← Multi-file schema, one *.prisma per domain
 │
 └── src/
     ├── main.ts

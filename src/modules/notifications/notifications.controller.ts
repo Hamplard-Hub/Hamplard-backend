@@ -5,6 +5,7 @@ import { NotificationsService } from './notifications.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { QueryNotificationsDto } from './dto/query-notifications.dto';
+import { ApiCursorPaginatedResponse, isCursorRequest } from '../../common/dto/cursor-pagination.dto';
 import { UpdateNotificationPreferenceDto } from './dto/update-notification-preference.dto';
 
 @ApiTags('notifications')
@@ -15,8 +16,17 @@ export class NotificationsController {
   constructor(private readonly notificationsService: NotificationsService) {}
 
   @Get()
-  @ApiOperation({ summary: 'Get notifications for the authenticated user' })
+  @ApiOperation({
+    summary: 'Get notifications for the authenticated user',
+    description:
+      'Send `cursor` (empty for the first page) for cursor pagination: returns `{ items, nextCursor }`. ' +
+      'Without `cursor`, the legacy page/limit response `{ data, meta }` is returned.',
+  })
+  @ApiCursorPaginatedResponse()
   findAll(@CurrentUser('id') userId: string, @Query() query: QueryNotificationsDto) {
+    if (isCursorRequest(query)) {
+      return this.notificationsService.findForUserCursor(userId, query);
+    }
     return this.notificationsService.findForUser(userId, query.unreadOnly, query.page, query.limit);
   }
 

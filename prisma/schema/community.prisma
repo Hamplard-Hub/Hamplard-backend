@@ -1,0 +1,250 @@
+// prisma/schema/community.prisma
+// Community — reviews, Q&A, discussions, moderation and gamification
+
+// ============================================================
+// ENUMS
+// ============================================================
+
+enum CommentReviewStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum ReportTargetType {
+  COURSE
+  COMMENT
+  PROFILE
+}
+
+enum ReportCategory {
+  SPAM
+  HARASSMENT
+  HATE_SPEECH
+  MISINFORMATION
+  INAPPROPRIATE_CONTENT
+  SCAM_FRAUD
+  COPYRIGHT
+  OTHER
+}
+
+enum ReportSeverity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum ReportStatus {
+  PENDING        // submitted, awaiting moderator review
+  UNDER_REVIEW   // a moderator has picked it up
+  RESOLVED       // action was taken on the target
+  DISMISSED      // reviewed, no action needed
+}
+
+enum PointsActivityType {
+  DAILY_LOGIN
+  LESSON_COMPLETED
+  ASSIGNMENT_SUBMITTED
+  EXAM_PASSED
+  COURSE_COMPLETED
+}
+
+enum BadgeRequirementType {
+  LESSONS_COMPLETED
+  COURSES_COMPLETED
+  POINTS_EARNED
+}
+
+// ============================================================
+// MODELS
+// ============================================================
+
+// Issue #459: the legacy `AbuseReport` model (table `abuse_reports`, served by
+// the removed `/reports` controller) has been consolidated into the single
+// moderation flag queue below. Historical rows were copied into
+// `moderation_flags` by the migration that introduced this model; the
+// `abuse_reports` table is dropped once the copy is verified.
+model ModerationFlag {
+  id             String           @id @default(uuid())
+  reporterId     String
+  targetType     ReportTargetType
+  targetId       String           // no cross-table FK: targetType decides which table targetId refers to
+  category       ReportCategory
+  severity       ReportSeverity   @default(MEDIUM)
+  description    String?
+  status         ReportStatus     @default(PENDING)
+  resolvedById   String?
+  resolutionNote String?
+  resolvedAt     DateTime?
+  // Set when the row was migrated from the legacy `abuse_reports` table (#459).
+  legacyReportId String?          @unique
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  // Relations
+  reporter   User  @relation("ReportsFiled", fields: [reporterId], references: [id])
+  resolvedBy User? @relation("ReportsHandled", fields: [resolvedById], references: [id])
+
+  @@index([targetType, targetId])
+  @@index([status])
+  @@index([reporterId])
+  // Moderation queue: `WHERE status IN (...) ORDER BY createdAt`.
+  @@index([status, createdAt])
+  @@map("moderation_flags")
+}
+
+model CourseReview {
+  id        String   @id @default(uuid())
+  courseId  String
+  studentId String
+  rating    Int      // 1-5
+  comment   String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  course  Course @relation(fields: [courseId], references: [id])
+  student User   @relation(fields: [studentId], references: [id])
+
+  @@unique([courseId, studentId])
+  @@index([courseId])
+  @@map("course_reviews")
+}
+
+model UserPoints {
+  id               String    @id @default(uuid())
+  userId           String    @unique
+  totalPoints      Int       @default(0)
+  currentStreak    Int       @default(0)
+  longestStreak    Int       @default(0)
+  lastActivityDate DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  // Relations
+  user User @relation(fields: [userId], references: [id])
+
+  @@map("user_points")
+}
+
+model PointsAward {
+  id           String             @id @default(uuid())
+  userId       String
+  activityType PointsActivityType
+  points       Int
+  awardedDate  DateTime           // midnight-normalized date the award applies to
+  createdAt    DateTime           @default(now())
+
+  // Relations
+  user User @relation(fields: [userId], references: [id])
+
+  @@unique([userId, activityType, awardedDate])
+  @@index([userId])
+  @@map("points_awards")
+}
+
+model Badge {
+  id               String               @id @default(uuid())
+  code             String               @unique
+  name             String
+  description      String?
+  iconUrl          String?
+  requirementType  BadgeRequirementType
+  requirementValue Int
+  isActive         Boolean              @default(true)
+  createdAt        DateTime             @default(now())
+  updatedAt        DateTime             @updatedAt
+
+  studentBadges StudentBadge[]
+
+  @@index([isActive])
+  @@map("badges")
+}
+
+model StudentBadge {
+  id        String   @id @default(uuid())
+  studentId String
+  badgeId   String
+  awardedAt DateTime @default(now())
+
+  student User  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  badge   Badge @relation(fields: [badgeId], references: [id], onDelete: Cascade)
+
+  @@unique([studentId, badgeId])
+  @@index([studentId, awardedAt])
+  @@map("student_badges")
+}
+
+model Question {
+  id        String   @id @default(uuid())
+  lessonId  String
+  authorId  String
+  title     String
+  content   String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  lesson  Lesson   @relation(fields: [lessonId], references: [id])
+  author  User     @relation("QuestionsAsked", fields: [authorId], references: [id])
+  answers Answer[]
+
+  @@index([lessonId])
+  @@map("questions")
+}
+
+model Answer {
+  id           String   @id @default(uuid())
+  questionId   String
+  authorId     String
+  content      String
+  isBestAnswer Boolean  @default(false)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  // Relations
+  question Question @relation(fields: [questionId], references: [id])
+  author   User     @relation("AnswersGiven", fields: [authorId], references: [id])
+
+  @@index([questionId])
+  @@map("answers")
+}
+
+model DiscussionComment {
+  id              String               @id @default(uuid())
+  discussionId    String
+  authorId        String
+  content         String
+  hidden          Boolean              @default(false)
+  flaggedCount    Int                  @default(0)
+  reviewStatus    CommentReviewStatus  @default(PENDING)
+  moderationNotes String?
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+
+  // Relations
+  author User @relation(fields: [authorId], references: [id])
+
+  @@index([discussionId])
+  @@index([authorId])
+  @@index([flaggedCount])
+  @@map("discussion_comments")
+}
+
+model LeaderboardSnapshot {
+  id         String   @id @default(uuid())
+  scope      String   // "GLOBAL" | "COURSE"
+  courseId   String?
+  userId     String
+  rank       Int
+  computedAt DateTime @default(now())
+
+  // Relations
+  user   User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  course Course? @relation(fields: [courseId], references: [id], onDelete: Cascade)
+
+  @@index([scope, courseId])
+  @@index([userId])
+  @@map("leaderboard_snapshots")
+}

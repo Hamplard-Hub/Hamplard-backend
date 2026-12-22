@@ -977,7 +977,9 @@ describe('CoursesService status transitions (issue #232)', () => {
 
         expect(mockPrisma.wishlistItem.findMany).toHaveBeenCalledWith({
           where: { courseId: MOCK_COURSE.id },
-          select: { studentId: true },
+          select: { id: true, studentId: true },
+          orderBy: { id: 'asc' },
+          take: 500,
         });
         expect(mockNotifications.notifyUser).toHaveBeenCalledTimes(2);
         expect(mockNotifications.notifyUser).toHaveBeenNthCalledWith(

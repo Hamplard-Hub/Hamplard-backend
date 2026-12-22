@@ -31,6 +31,9 @@ export interface CronRunHandle {
  *     await run.fail(err);
  *   }
  */
+/** Stale RUNNING rows handled per lookup; the rest are caught on the next sweep (issue #592). */
+const MAX_STALE_RUNS = 500;
+
 @Injectable()
 export class CronMonitorService {
   private readonly logger = new Logger(CronMonitorService.name);
@@ -177,9 +180,19 @@ export class CronMonitorService {
   async getStats() {
     const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000); // 30 days
 
+    // Stats must count every run in the window, so this is bounded by time
+    // (30 days) and reads only the columns it aggregates.
+    // eslint-disable-next-line no-restricted-syntax -- bounded: 30-day window of an admin-only aggregate
     const runs = await this.prisma.cronJobRun.findMany({
       where: { startedAt: { gte: since } },
       orderBy: { startedAt: 'desc' },
+      select: {
+        jobName: true,
+        status: true,
+        startedAt: true,
+        durationMs: true,
+        error: true,
+      },
     });
 
     // Group by jobName
@@ -282,6 +295,7 @@ export class CronMonitorService {
         startedAt: { lt: threshold },
       },
       orderBy: { startedAt: 'asc' },
+      take: MAX_STALE_RUNS,
     });
   }
 

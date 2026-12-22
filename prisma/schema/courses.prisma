@@ -1,0 +1,651 @@
+// prisma/schema/courses.prisma
+// Courses — catalog, content, quizzes, exams, certificates, live sessions, tags and learning paths
+
+// ============================================================
+// ENUMS
+// ============================================================
+
+enum CourseStatus {
+  DRAFT         // instructor editing, not yet submitted
+  PENDING       // submitted for admin review
+  ACTIVE        // approved and enrollable
+  PAUSED        // temporarily unavailable
+  ARCHIVED      // permanently removed
+}
+
+enum LessonType {
+  VIDEO
+  TEXT
+  QUIZ
+  ASSIGNMENT
+}
+
+enum QuestionType {
+  MULTIPLE_CHOICE
+  SINGLE_CHOICE
+  TRUE_FALSE
+  SHORT_ANSWER
+}
+
+enum AssignmentStatus {
+  PENDING       // student not submitted yet
+  SUBMITTED     // student submitted, awaiting review
+  APPROVED      // instructor approved
+  REJECTED      // instructor rejected, student must resubmit
+}
+
+enum LiveSessionStatus {
+  SCHEDULED
+  RESCHEDULED
+  CANCELLED
+  COMPLETED
+}
+
+enum QuizSessionStatus {
+  IN_PROGRESS
+  COMPLETED
+  EXPIRED
+}
+
+enum LearningPathStatus {
+  DRAFT      // admin still curating courses and order
+  PUBLISHED  // visible to students for enrollment
+  ARCHIVED   // retired from student listings
+}
+
+// ============================================================
+// MODELS
+// ============================================================
+
+model Course {
+  id                  String       @id  // matches on-chain course_id
+  instructorAddress   String
+  title               String
+  description         String?
+  category            String       // e.g. "Tailoring", "Makeup", "Baking"
+  level               String       @default("Beginner") // Beginner | Intermediate | Advanced
+  language            String       @default("English")
+  thumbnailUrl        String?
+  previewVideoUrl     String?
+  price               Decimal      // in USDC (human-readable, e.g. 50.00)
+  platformFeePercent  Int          @default(20)
+  status              CourseStatus @default(DRAFT)
+  totalLessons        Int          @default(0)
+  totalDuration       Int          @default(0) // minutes
+  totalEnrollments    Int          @default(0)
+  totalRevenue        Decimal      @default(0)
+  avgRating           Float        @default(0)
+  totalReviews        Int          @default(0)
+  txHash              String?      // on-chain registration tx
+  approvedAt          DateTime?
+  rejectionReason     String?      // latest admin rejection feedback; cleared on resubmission (#444)
+  rejectedAt          DateTime?
+  createdAt           DateTime     @default(now())
+  updatedAt           DateTime     @updatedAt
+
+  // Relations
+  instructor    User          @relation("InstructorCourses", fields: [instructorAddress], references: [stellarAddress])
+  modules       CourseModule[]
+  enrollments   Enrollment[]
+  certificates  Certificate[]
+  events        ChainEvent[]
+  exam          Exam?
+  liveSessions  LiveSession[]
+  reviews       CourseReview[]
+  bundleCourses BundleCourse[]
+  invoices      Invoice[]
+  coupons       Coupon[]
+  wishlistItems WishlistItem[]
+  tags          CourseTag[]
+  pathCourses   LearningPathCourse[]
+  prerequisites CoursePrerequisite[] @relation("CourseRequires") // this course requires them
+  unlocks       CoursePrerequisite[] @relation("CourseUnlocks")  // courses requiring this one
+  dripConfig    CourseDripConfig?
+  backups       CourseBackup[]
+  leaderboardSnapshots LeaderboardSnapshot[]
+  announcements Announcement[]
+
+  @@map("courses")
+}
+
+model CourseSearchTerm {
+  id             String   @id @default(uuid())
+  term           String   @unique
+  searchCount    Int      @default(0)
+  lastSearchedAt DateTime @default(now())
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([searchCount])
+  @@index([lastSearchedAt])
+  @@map("course_search_terms")
+}
+
+model Announcement {
+  id        String   @id @default(uuid())
+  courseId  String
+  createdById String
+  title     String
+  content   String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  course    Course @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  createdBy User   @relation("AnnouncementsCreated", fields: [createdById], references: [id], onDelete: Cascade)
+
+  @@index([courseId])
+  @@index([createdAt])
+  @@map("announcements")
+}
+
+model CourseModule {
+  id          String   @id @default(uuid())
+  courseId    String
+  title       String
+  position    Int      // ordering within the course
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  // Relations
+  course   Course   @relation(fields: [courseId], references: [id])
+  lessons  Lesson[]
+
+  @@map("course_modules")
+}
+
+model Lesson {
+  id           String      @id @default(uuid())
+  moduleId     String
+  title        String
+  description  String?
+  type         LessonType  @default(VIDEO)
+  videoUrl     String?     // URL to video file (S3 / local)
+  videoDuration Int?       // seconds
+  videoRenditions Json?    // transcoded renditions keyed by preset, e.g. { "720p": { originUrl, cdnUrl, width, height } }
+  quizDurationMinutes Int  @default(15)
+  thumbnailUrl String?     // URL to auto-generated or manually set thumbnail
+  content      String?     // for TEXT type lessons
+  resourceUrl  String?     // downloadable resource
+  position     Int         // ordering within the module
+  isFree       Boolean     @default(false) // preview lesson
+  // Quiz grading & attempt policy (#236, #238) — enforced server-side only
+  passThreshold          Int  @default(70) // pass percentage (0-100)
+  maxAttempts            Int? // null = unlimited attempts
+  attemptCooldownMinutes Int  @default(0)  // wait between attempts, 0 = none
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+
+  // Relations
+  module      CourseModule @relation(fields: [moduleId], references: [id])
+  progress    LessonProgress[]
+  assignment  Assignment?
+  quizQuestions QuizQuestion[]
+  quizAttempts QuizAttempt[]
+  quizSessions QuizSession[]
+  questions   Question[]
+  dripConfig  LessonDripConfig?
+  dripUnlocks EnrollmentLessonUnlock[]
+
+  @@map("lessons")
+}
+
+model QuizQuestion {
+  id            String       @id @default(uuid())
+  lessonId      String
+  question      String
+  type          QuestionType @default(SINGLE_CHOICE)
+  options       Json?        // Array of options, e.g. ["Option A", "Option B"]
+  correctAnswer Json         // Array of correct indices, e.g. [0], or text answer ["True"]
+  explanation   String?
+  points        Int          @default(1)
+  position      Int          // ordering within the lesson
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  // Relations
+  lesson Lesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+
+  @@index([lessonId])
+  @@map("quiz_questions")
+}
+
+model QuizAttempt {
+  id          String   @id @default(uuid())
+  lessonId    String
+  studentId   String
+  score       Int      // score percentage achieved (0-100)
+  passed      Boolean
+  answers     Json?    // per-question submitted answers + correctness breakdown
+  attemptedAt DateTime @default(now())
+
+  lesson  Lesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+  student User   @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@index([lessonId, studentId])
+  @@index([studentId])
+  @@map("quiz_attempts")
+}
+
+model QuizSession {
+  id              String            @id @default(uuid())
+  lessonId        String
+  userId          String
+  startTime       DateTime          @default(now())
+  durationSeconds Int
+  expiresAt       DateTime
+  status          QuizSessionStatus @default(IN_PROGRESS)
+  result          Json?
+  autoSubmitted   Boolean           @default(false)
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+
+  lesson Lesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  // Auto-submit sweeper: `WHERE status = IN_PROGRESS AND expiresAt <= now`.
+  @@index([status, expiresAt])
+  @@index([lessonId])
+  @@map("quiz_sessions")
+}
+
+model Assignment {
+  id           String   @id @default(uuid())
+  lessonId     String   @unique
+  title        String
+  description  String
+  instructions String?
+  createdAt    DateTime @default(now())
+
+  // Relations
+  lesson      Lesson    @relation(fields: [lessonId], references: [id])
+  submissions AssignmentSubmission[]
+
+  @@map("assignments")
+}
+
+model AssignmentSubmission {
+  id           String           @id @default(uuid())
+  assignmentId String
+  studentId    String
+  submissionUrl String?         // uploaded file or link
+  notes        String?
+  status       AssignmentStatus @default(PENDING)
+  feedback     String?          // instructor feedback
+  submittedAt  DateTime         @default(now())
+  reviewedAt   DateTime?
+
+  // Relations
+  assignment Assignment @relation(fields: [assignmentId], references: [id])
+  student    User       @relation(fields: [studentId], references: [id])
+
+  @@unique([assignmentId, studentId])
+  @@index([status])
+  @@map("assignment_submissions")
+}
+
+model CourseDripConfig {
+  id               String   @id @default(uuid())
+  courseId         String   @unique
+  enabled          Boolean  @default(false)
+  dripIntervalDays Int      @default(1)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  course Course @relation(fields: [courseId], references: [id], onDelete: Cascade)
+
+  @@map("course_drip_configs")
+}
+
+model LessonDripConfig {
+  id         String    @id @default(uuid())
+  lessonId   String    @unique
+  delayDays  Int       @default(0)
+  unlockDate DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  lesson Lesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+
+  @@map("lesson_drip_configs")
+}
+
+model EnrollmentLessonUnlock {
+  id           String    @id @default(uuid())
+  enrollmentId String
+  lessonId     String
+  unlockAt     DateTime
+  isOverridden Boolean   @default(false)
+  overriddenBy String?
+  notifiedAt   DateTime?
+  // Issue #461 — notification attempt tracking so persistently failing rows
+  // (e.g. deleted users) are skipped after N failures instead of being
+  // re-selected on every cron tick.
+  notificationAttempts      Int       @default(0)
+  lastNotificationAttemptAt DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  enrollment Enrollment @relation(fields: [enrollmentId], references: [id], onDelete: Cascade)
+  lesson     Lesson     @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+
+  @@unique([enrollmentId, lessonId])
+  @@index([enrollmentId])
+  @@index([unlockAt])
+  // Drip notifier cron: `WHERE unlockAt <= now AND notifiedAt IS NULL`.
+  @@index([unlockAt, notifiedAt])
+  // Issue #461 — notifier cron query that also filters out exhausted rows:
+  // `WHERE notifiedAt IS NULL AND notificationAttempts < N AND unlockAt <= now`.
+  @@index([notifiedAt, notificationAttempts, unlockAt])
+  @@map("enrollment_lesson_unlocks")
+}
+
+model WishlistItem {
+  id             String    @id @default(uuid())
+  studentId      String
+  courseId       String
+  lastReminderAt DateTime?
+  reminderCount  Int       @default(0)
+  createdAt      DateTime  @default(now())
+
+  // Relations
+  student User   @relation(fields: [studentId], references: [id])
+  course  Course @relation(fields: [courseId], references: [id])
+
+  @@unique([studentId, courseId])
+  @@index([studentId])
+  @@map("wishlist_items")
+}
+
+model LessonProgress {
+  id           String   @id @default(uuid())
+  enrollmentId String
+  lessonId     String
+  completed    Boolean  @default(false)
+  watchedSecs  Int      @default(0) // seconds watched
+  completedAt  DateTime?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  // Relations
+  enrollment Enrollment @relation(fields: [enrollmentId], references: [id])
+  lesson     Lesson     @relation(fields: [lessonId], references: [id])
+
+  @@unique([enrollmentId, lessonId])
+  @@map("lesson_progress")
+}
+
+model Certificate {
+  id              String   @id  // matches on-chain certificate_id
+  studentId       String
+  courseId        String
+  courseTitle     String   // stored for quick display
+  instructorAddress String
+  txHash          String?  // on-chain certificate issuance tx
+  pdfUrl          String?  // generated PDF file reference/URL
+  isRevoked       Boolean   @default(false)
+  revokedById     String?
+  revokedAt       DateTime?
+  revokeReason    String?
+  issuedAt        DateTime  @default(now())
+
+  // Relations
+  student   User              @relation(fields: [studentId], references: [id])
+  revokedBy User?             @relation("CertificatesRevoked", fields: [revokedById], references: [id])
+  course    Course            @relation(fields: [courseId], references: [id])
+  share     CertificateShare?
+
+  @@unique([studentId, courseId])
+  @@index([revokedById])
+  @@map("certificates")
+}
+
+model CertificateShare {
+  id            String    @id @default(uuid())
+  certificateId String   @unique
+  token         String    @unique
+  viewCount     Int       @default(0)
+  lastViewedAt  DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  certificate Certificate @relation(fields: [certificateId], references: [id], onDelete: Cascade)
+
+  @@map("certificate_shares")
+}
+
+// Admin-configured certificate branding/layout per course category.
+// At most one template may be active for a given category (enforced in SQL
+// via a partial unique index and in the service on activation).
+model CertificateTemplate {
+  id          String   @id @default(uuid())
+  name        String
+  category    String   // matches Course.category, e.g. "Tailoring"
+  branding    Json     // logo, colors, organization name, footer
+  layout      Json     // orientation, title/body copy, field visibility
+  signatures  Json     // [{ name, label, title?, imageUrl? }]
+  isActive    Boolean  @default(false)
+  createdById String
+  activatedAt DateTime?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([category])
+  @@index([category, isActive])
+  @@map("certificate_templates")
+}
+
+model Exam {
+  id            String        @id @default(uuid())
+  courseId      String        @unique
+  title         String
+  description   String?
+  passingScore  Int           @default(70) // percentage 0-100
+  cooldownHours Int           @default(24) // retake cooldown in hours
+  questions     Json          // Array of exam questions with correct answers
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  course        Course        @relation(fields: [courseId], references: [id])
+  attempts      ExamAttempt[]
+
+  @@map("exams")
+}
+
+model ExamAttempt {
+  id          String   @id @default(uuid())
+  examId      String
+  studentId   String
+  score       Int      // score percentage achieved
+  passed      Boolean
+  answers     Json?    // Submitted answers
+  attemptedAt DateTime @default(now())
+
+  exam        Exam     @relation(fields: [examId], references: [id])
+  student     User     @relation(fields: [studentId], references: [id])
+
+  @@index([examId, studentId])
+  @@map("exam_attempts")
+}
+
+model LiveSession {
+  id                String            @id @default(uuid())
+  courseId          String
+  instructorAddress String
+  title             String
+  description       String?
+  scheduledAt       DateTime
+  durationMinutes   Int               @default(60)
+  capacity          Int               @default(50)
+  meetingUrl        String?
+  status            LiveSessionStatus @default(SCHEDULED)
+  reminderSent      Boolean           @default(false)
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  course            Course            @relation(fields: [courseId], references: [id])
+  rsvps             LiveSessionRsvp[]
+
+  @@index([courseId])
+  @@index([instructorAddress])
+  @@index([scheduledAt, status])
+  @@map("live_sessions")
+}
+
+model Tag {
+  id         String   @id @default(uuid())
+  name       String   @unique  // normalized lowercase slug, e.g. "web-design"
+  label      String            // display label, e.g. "Web Design"
+  usageCount Int      @default(0)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  // Relations
+  courses CourseTag[]
+
+  @@index([usageCount])
+  @@index([name])
+  @@map("tags")
+}
+
+model CourseTag {
+  id       String @id @default(uuid())
+  courseId String
+  tagId    String
+
+  // Relations
+  course Course @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  tag    Tag    @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@unique([courseId, tagId])
+  @@index([courseId])
+  @@index([tagId])
+  @@map("course_tags")
+}
+
+model CourseDraft {
+  id                String   @id @default(uuid())
+  courseId          String?
+  instructorId      String
+  instructorAddress String
+  title             String?
+  data              Json
+  version           Int      @default(1)
+  lastSavedAt       DateTime @default(now())
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  instructor User @relation("InstructorCourseDrafts", fields: [instructorId], references: [id], onDelete: Cascade)
+
+  @@index([instructorId])
+  @@index([courseId])
+  @@index([lastSavedAt])
+  @@map("course_drafts")
+}
+
+model LearningPath {
+  id           String             @id @default(uuid())
+  title        String
+  slug         String             @unique // normalised, URL-safe identifier
+  description  String?
+  thumbnailUrl String?
+  status       LearningPathStatus @default(DRAFT)
+  createdById  String
+  publishedAt  DateTime?
+  createdAt    DateTime           @default(now())
+  updatedAt    DateTime           @updatedAt
+
+  // Relations
+  createdBy    User                 @relation("LearningPathCreator", fields: [createdById], references: [id])
+  courses      LearningPathCourse[]
+  enrollments  LearningPathEnrollment[]
+  certificates LearningPathCertificate[]
+
+  @@index([status])
+  @@index([createdById])
+  @@map("learning_paths")
+}
+
+model LearningPathCourse {
+  id       String @id @default(uuid())
+  pathId   String
+  courseId String
+  position Int    // ordering within the path (0-based)
+
+  // Relations
+  path   LearningPath @relation(fields: [pathId], references: [id], onDelete: Cascade)
+  course Course       @relation(fields: [courseId], references: [id], onDelete: Cascade)
+
+  @@unique([pathId, courseId])
+  @@unique([pathId, position])
+  @@index([pathId])
+  @@index([courseId])
+  @@map("learning_path_courses")
+}
+
+// A path the student has started. Course access still comes from Enrollment.
+model LearningPathEnrollment {
+  id          String    @id @default(uuid())
+  studentId   String
+  pathId      String
+  enrolledAt  DateTime  @default(now())
+  completedAt DateTime? // set when the path certificate is issued
+
+  // Relations
+  student User         @relation(fields: [studentId], references: [id])
+  path    LearningPath @relation(fields: [pathId], references: [id], onDelete: Cascade)
+
+  @@unique([studentId, pathId])
+  // "My paths" lists a student's started paths newest first.
+  @@index([studentId, enrolledAt])
+  @@index([pathId])
+  @@map("learning_path_enrollments")
+}
+
+model LearningPathCertificate {
+  id        String   @id
+  studentId String
+  pathId    String?  // null once the path is deleted; the certificate is kept
+  pathTitle String   // title at the time of issue
+  issuedAt  DateTime @default(now())
+
+  // Relations
+  student User          @relation(fields: [studentId], references: [id])
+  path    LearningPath? @relation(fields: [pathId], references: [id], onDelete: SetNull)
+
+  @@unique([studentId, pathId])
+  @@index([pathId])
+  @@map("learning_path_certificates")
+}
+
+model CoursePrerequisite {
+  id             String @id @default(uuid())
+  courseId       String // course that REQUIRES the prerequisite
+  prerequisiteId String // course that must be COMPLETED first
+
+  // Relations
+  course       Course @relation("CourseRequires", fields: [courseId], references: [id], onDelete: Cascade)
+  prerequisite Course @relation("CourseUnlocks", fields: [prerequisiteId], references: [id], onDelete: Cascade)
+
+  @@unique([courseId, prerequisiteId])
+  @@index([courseId])
+  @@index([prerequisiteId])
+  @@map("course_prerequisites")
+}
+
+model LiveSessionRsvp {
+  id        String      @id @default(uuid())
+  sessionId String
+  studentId String
+  rsvpedAt  DateTime    @default(now())
+
+  // Relations
+  session   LiveSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  student   User        @relation("UserLiveSessionRsvps", fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, studentId])
+  @@index([sessionId])
+  @@index([studentId])
+  @@map("live_session_rsvps")
+}

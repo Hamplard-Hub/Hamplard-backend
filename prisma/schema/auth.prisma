@@ -1,0 +1,263 @@
+// prisma/schema/auth.prisma
+// Auth — users, sessions, tokens, KYC and personal-data exports
+
+// ============================================================
+// ENUMS
+// ============================================================
+
+// ------------------------------------------------------------
+// INDEXING CONVENTIONS (issue #341)
+// Hot queries that filter on several columns get a composite @@index whose
+// column order follows the query: equality columns first, then the range /
+// ORDER BY column (e.g. notifications `(userId, read, createdAt)`). A
+// composite index also serves queries on its leading column(s), so a
+// separate single-column index on that prefix is only kept where it already
+// existed. Each composite index carries a comment naming the query it backs.
+// ------------------------------------------------------------
+enum UserRole {
+  STUDENT
+  INSTRUCTOR
+  ADMIN
+}
+
+enum KycStatus {
+  PENDING
+  UNDER_REVIEW
+  APPROVED
+  REJECTED
+  REVOKED
+}
+
+enum KycDocumentType {
+  NATIONAL_ID
+  PASSPORT
+  DRIVERS_LICENSE
+  UTILITY_BILL
+  BANK_STATEMENT
+  OTHER
+}
+
+enum DataExportJobStatus {
+  PENDING     // request accepted, export not started yet
+  PROCESSING  // data is being compiled across modules
+  COMPLETED   // export file is ready for download
+  FAILED      // compilation failed; errorMessage explains why
+  EXPIRED     // retention window elapsed; file was destroyed
+}
+
+// ============================================================
+// MODELS
+// ============================================================
+
+model User {
+  id             String    @id @default(uuid())
+  stellarAddress String?   @unique
+  googleId       String?   @unique
+  email          String?   @unique
+  name           String?
+  bio            String?
+  avatarUrl      String?
+  role           UserRole  @default(STUDENT)
+  isVerified     Boolean   @default(false)
+  // Partial uniqueness for active verified accounts is enforced by the
+  // users_active_verified_phone_key SQL migration (not expressible in Prisma 5).
+  phoneNumber    String?
+  phoneCountryCode String?
+  isPhoneVerified Boolean  @default(false)
+  phoneVerifiedAt DateTime?
+  isBanned       Boolean   @default(false)
+  bannedAt       DateTime?
+  banReason      String?
+  banNotes       String?
+  isSuspended    Boolean   @default(false)
+  suspendedAt    DateTime?
+  suspendedUntil DateTime?
+  suspensionReason String?
+  twoFactorSecret        String?
+  twoFactorEnabled       Boolean   @default(false)
+  twoFactorEnabledAt     DateTime?
+  twoFactorRecoveryCodes String[]  @default([])
+  // Issues #74/#75 — account lifecycle
+  deactivatedAt  DateTime?  // set while the account is voluntarily deactivated
+  deletedAt      DateTime?  // set once the account has been anonymised (irreversible)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  // Relations
+  coursesCreated      Course[]              @relation("InstructorCourses")
+  enrollments         Enrollment[]
+  assignments         AssignmentSubmission[]
+  notifications       Notification[]
+  certificates        Certificate[]
+  certificatesRevoked Certificate[]         @relation("CertificatesRevoked")
+  examAttempts        ExamAttempt[]
+  quizAttempts        QuizAttempt[]
+  quizSessions        QuizSession[]
+  payouts             Payout[]              @relation("Payouts")
+  reportsFiled        ModerationFlag[]      @relation("ReportsFiled")
+  reportsHandled      ModerationFlag[]      @relation("ReportsHandled")
+  reviews             CourseReview[]
+  discussionComments  DiscussionComment[]
+  fraudFlags          EnrollmentFraudFlag[] @relation("StudentFraudFlags")
+  fraudReviewed       EnrollmentFraudFlag[] @relation("FraudReviewedBy")
+  refundRequests      Refund[]
+  refundReviews       Refund[]              @relation("RefundReviewer")
+  bundlesCreated      Bundle[]              @relation("InstructorBundles")
+  bundleEnrollments   BundleEnrollment[]
+  invoices            Invoice[]
+  couponsCreated      Coupon[]              @relation("CouponCreator")
+  couponRedemptions   CouponRedemption[]    @relation("CouponRedemptions")
+  disputesFiled       Dispute[]             @relation("DisputesFiled")
+  disputesResolved    Dispute[]             @relation("DisputesResolved")
+  kycSubmissions      KycSubmission[]       @relation("KycSubmissions")
+  kycReviews          KycSubmission[]       @relation("KycReviews")
+  payoutSchedule      PayoutSchedule?       @relation("PayoutSchedule")
+  referralCode        ReferralCode?
+  referralsMade       Referral[]            @relation("ReferralsMade")
+  announcementsCreated Announcement[]       @relation("AnnouncementsCreated")
+  referralReceived    Referral?             @relation("ReferredBy")
+  referralRewards     ReferralReward[]      @relation("ReferralRewards")
+  deviceTokens        NotificationDeviceToken[]
+  notificationPreferences NotificationPreference[]
+  digestPreference    NotificationDigestPreference?
+  auditLogs           AdminAuditLog[]       @relation("AuditLogActor")
+  courseRestoreJobs   CourseRestoreJob[]    @relation("CourseRestoreRequester")
+  smsMessages         SmsMessage[]
+  wishlistItems       WishlistItem[]
+  points              UserPoints?
+  pointsAwards        PointsAward[]
+  questionsAsked      Question[]            @relation("QuestionsAsked")
+  answersGiven        Answer[]              @relation("AnswersGiven")
+  courseDrafts        CourseDraft[]         @relation("InstructorCourseDrafts")
+  refreshTokens       RefreshToken[]
+  learningPathsCreated LearningPath[]       @relation("LearningPathCreator")
+  learningPathEnrollments  LearningPathEnrollment[]
+  learningPathCertificates LearningPathCertificate[]
+  phoneOtps            PhoneOtp[]           @relation("UserPhoneOtps")
+  sessions            Session[]             @relation("UserSessions")
+  badgesEarned        StudentBadge[]
+  dataExportJobs      DataExportJob[]       @relation("DataExportRequester")
+  courseBackups       CourseBackup[]        @relation("CourseBackupRequester")
+  leaderboardSnapshots LeaderboardSnapshot[]
+  payments            Payment[]
+  liveSessionRsvps     LiveSessionRsvp[]     @relation("UserLiveSessionRsvps")
+
+  @@map("users")
+}
+
+model RefreshToken {
+  id         String    @id @default(uuid())
+  userId     String
+  familyId   String
+  generation Int
+  tokenHash  String    @unique
+  expiresAt  DateTime
+  consumedAt DateTime?
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([familyId])
+  @@index([userId])
+  @@index([expiresAt])
+  @@index([revokedAt])
+  @@map("refresh_tokens")
+}
+
+model PhoneOtp {
+  id           String    @id @default(uuid())
+  userId       String
+  phoneNumber  String
+  countryCode  String
+  otp          String
+  attemptCount Int       @default(0)
+  expiresAt    DateTime
+  verifiedAt   DateTime?
+  isUsed       Boolean   @default(false)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  // Relations
+  user User @relation("UserPhoneOtps", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([phoneNumber])
+  @@index([expiresAt])
+  @@index([isUsed])
+  @@map("phone_otp")
+}
+
+// Tracks an issued JWT so it can be listed and revoked per device (issue #69).
+model Session {
+  id           String    @id @default(uuid())
+  userId       String
+  jti          String    @unique // matches the `jti` claim embedded in the JWT
+  familyId     String?
+  refreshFamilyId String?
+  deviceLabel  String?   // parsed friendly label, e.g. "Chrome on Windows"
+  userAgent    String?
+  ipAddress    String?
+  createdAt    DateTime  @default(now())
+  lastActiveAt DateTime  @default(now())
+  expiresAt    DateTime
+  revokedAt    DateTime?
+
+  // Relations
+  user User @relation("UserSessions", fields: [userId], references: [id])
+
+  @@index([userId])
+  @@index([familyId])
+  @@index([refreshFamilyId])
+  @@index([expiresAt])
+  @@index([revokedAt])
+  @@map("sessions")
+}
+
+model KycSubmission {
+  id             String          @id @default(uuid())
+  instructorId   String
+  documentType   KycDocumentType
+  documentUrl    String          // uploaded file path / URL
+  additionalUrl  String?         // second document (e.g. selfie)
+  notes          String?         // submitter-supplied notes captured at submission time
+  status         KycStatus       @default(PENDING)
+  adminNotes     String?
+  reviewedById   String?
+  reviewedAt     DateTime?
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  // Relations
+  instructor  User  @relation("KycSubmissions", fields: [instructorId], references: [id])
+  reviewedBy  User? @relation("KycReviews", fields: [reviewedById], references: [id])
+
+  @@index([instructorId])
+  @@index([status])
+  @@map("kyc_submissions")
+}
+
+model DataExportJob {
+  id             String              @id @default(uuid())
+  userId         String
+  status         DataExportJobStatus @default(PENDING)
+  payload        Json?
+  fileSizeBytes  Int?
+  checksum       String?
+  errorMessage   String?
+  requestedAt    DateTime            @default(now())
+  startedAt      DateTime?
+  completedAt    DateTime?
+  expiresAt      DateTime?
+  downloadCount  Int                 @default(0)
+  lastDownloadAt DateTime?
+
+  // Relations
+  user User @relation("DataExportRequester", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([status])
+  @@index([expiresAt])
+  @@map("data_export_jobs")
+}

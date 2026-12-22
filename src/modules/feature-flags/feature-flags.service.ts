@@ -66,6 +66,7 @@ export class FeatureFlagsService {
   }
 
   async findAll() {
+    // eslint-disable-next-line no-restricted-syntax -- bounded: admin-managed flag registry, small config table
     return this.prisma.featureFlag.findMany({
       orderBy: { key: 'asc' },
     });
@@ -147,6 +148,9 @@ export class FeatureFlagsService {
     userId?: string;
     role?: string;
   }): Promise<Record<string, boolean>> {
+    // Bootstrapping evaluates every flag; the registry is a small,
+    // admin-managed config table.
+    // eslint-disable-next-line no-restricted-syntax -- bounded: admin-managed flag registry, small config table
     const flags = await this.prisma.featureFlag.findMany({
       orderBy: { key: 'asc' },
     });

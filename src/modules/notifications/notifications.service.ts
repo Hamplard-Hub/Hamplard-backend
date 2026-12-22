@@ -4,7 +4,8 @@ import { Cron } from '@nestjs/schedule';
 import { GoogleAuth } from 'google-auth-library';
 import * as nodemailer from 'nodemailer';
 import { PrismaService } from '../../common/prisma/prisma.service';
-import { NotificationType, UserRole } from '@prisma/client';
+import { Notification, NotificationType, Prisma, UserRole } from '@prisma/client';
+import { CursorPage, cursorPaginate } from '../../common/dto/cursor-pagination.dto';
 import { QueueService } from '../../common/queue/queue.service';
 import { CronMonitorService } from '../cron-monitor/cron-monitor.service';
 import { UpdateNotificationPreferenceDto } from './dto/update-notification-preference.dto';
@@ -157,6 +158,29 @@ export class NotificationsService {
     ]);
 
     return { data: notifications, meta: { total, page, limit } };
+  }
+
+  /**
+   * Cursor-paginated notification feed (issue #593): newest first, keyed on
+   * `(createdAt, id)` so deep pages stay as cheap as the first one.
+   */
+  async findForUserCursor(
+    userId: string,
+    query: { unreadOnly?: boolean; cursor?: string; limit?: number },
+  ): Promise<CursorPage<Notification>> {
+    const where: Prisma.NotificationWhereInput = { userId };
+    if (query.unreadOnly) where.read = false;
+
+    const hiddenTypes = await this.getInAppDisabledTypes(userId);
+    if (hiddenTypes.length) where.type = { notIn: hiddenTypes };
+
+    return cursorPaginate(query, { sortField: 'createdAt' }, ({ where: keyset, orderBy, take }) =>
+      this.prisma.notification.findMany({
+        where: { AND: [where, keyset as Prisma.NotificationWhereInput] },
+        orderBy: orderBy as Prisma.NotificationOrderByWithRelationInput[],
+        take,
+      }),
+    );
   }
 
   async getUnreadCount(userId: string) {

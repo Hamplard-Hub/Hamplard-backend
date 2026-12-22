@@ -134,8 +134,15 @@ curl http://localhost:3000/api/v1/health
 ```
 hamplard-backend/
 ├── prisma/
-│   ├── schema.prisma          # Database schema
-│   ├── migrations/            # Database migrations
+│   ├── schema/                # Multi-file Prisma schema, split by domain
+│   │   ├── schema.prisma      # generator + datasource
+│   │   ├── auth.prisma        # users, sessions, tokens, KYC
+│   │   ├── courses.prisma     # catalog, content, quizzes, certificates
+│   │   ├── billing.prisma     # enrollments, payments, payouts, referrals
+│   │   ├── community.prisma   # reviews, Q&A, moderation, gamification
+│   │   ├── notifications.prisma
+│   │   ├── admin.prisma       # audit log, analytics, backups, flags, cron
+│   │   └── migrations/        # Database migrations
 │   └── seed.ts                # Database seeding script
 │
 ├── src/
@@ -471,6 +478,30 @@ if (enrollmentPercentage < 100) {
 }
 ```
 
+### Bounded Queries
+
+Every Prisma `findMany` must be bounded. ESLint (`no-restricted-syntax`)
+flags any `findMany` call without a top-level `take`.
+
+- **User-facing lists**: paginate. Prefer the shared cursor helper in
+  `src/common/dto/cursor-pagination.dto.ts` (`cursorPaginate`, request
+  `{ cursor, limit }`, response `{ items, nextCursor }`) for large or
+  append-heavy tables. Use `PaginationQueryDto` (`page`/`limit`) for small ones.
+- **Lookups by a list of ids**: set `take` to the list length when each id
+  matches at most one row.
+- **Batch jobs and crons**: process a fixed `take` per run or loop in keyset
+  batches.
+- **When every row is genuinely needed** (a transaction over one record's
+  children, a small admin config table, a report aggregate), justify it on the
+  line above the call:
+
+  ```typescript
+  // eslint-disable-next-line no-restricted-syntax -- bounded: one course's modules, all replaced by the restore
+  const modules = await tx.courseModule.findMany({ where: { courseId } });
+  ```
+
+Admin bulk exports, scripts and tests are exempt (see `overrides` in `.eslintrc.js`).
+
 ---
 
 ## Commit Guidelines
@@ -536,6 +567,7 @@ The scope should be the name of the module affected:
 - [ ] No console.log or debugging code left in
 - [ ] Environment variables documented in `.env.example` (if added)
 - [ ] Database migrations tested (if schema changed)
+- [ ] Every new `findMany` has a `take` / pagination, or a `-- bounded: <reason>` justification
 
 ### PR Title Format
 
@@ -608,7 +640,7 @@ When you modify the Prisma schema:
 npx prisma migrate dev --name add_course_rating
 
 # This will:
-# 1. Create a new migration file in prisma/migrations/
+# 1. Create a new migration file in prisma/schema/migrations/
 # 2. Apply the migration to your local database
 # 3. Regenerate the Prisma Client
 ```
@@ -636,7 +668,10 @@ npx prisma migrate status
 
 ### Schema Changes Checklist
 
-- [ ] Update `prisma/schema.prisma`
+- [ ] Update the domain file under `prisma/schema/` that owns the model
+      (`auth`, `courses`, `billing`, `community`, `notifications`, `admin`).
+      Prisma reads every `*.prisma` file in that folder as one schema
+      (`prismaSchemaFolder`), so relations can cross files freely.
 - [ ] Create migration with descriptive name
 - [ ] Test migration locally
 - [ ] Update relevant DTOs and entities

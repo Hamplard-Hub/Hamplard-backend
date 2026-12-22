@@ -394,6 +394,9 @@ export class RestoreService {
     if (exists) {
       // Clear dependents (lesson progress, quiz questions, assignments, lessons,
       // then modules) before writing the new structure — all within the same tx.
+      // Restoring replaces one course's whole structure, so every module and
+      // lesson id of that course is needed inside the transaction.
+      // eslint-disable-next-line no-restricted-syntax -- bounded: one course's modules, all replaced by the restore
       const modules = await tx.courseModule.findMany({
         where: { courseId: course.id },
         select: { id: true },
@@ -401,6 +404,7 @@ export class RestoreService {
       const moduleIds = modules.map((m) => m.id);
 
       if (moduleIds.length) {
+        // eslint-disable-next-line no-restricted-syntax -- bounded: one course's lessons, all replaced by the restore
         const lessons = await tx.lesson.findMany({
           where: { moduleId: { in: moduleIds } },
           select: { id: true },

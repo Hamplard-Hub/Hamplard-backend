@@ -67,6 +67,7 @@ export class InstructorDashboardService {
     const period = this.resolvePeriod(dto);
 
     // Get all courses for this instructor
+    // eslint-disable-next-line no-restricted-syntax -- bounded: one instructor's own courses
     const courses = await this.prisma.course.findMany({
       where: { instructorAddress: instructor.stellarAddress ?? '__none__' },
       select: { id: true, title: true },
@@ -197,6 +198,7 @@ export class InstructorDashboardService {
   ): Promise<
     Record<string, { total: number; completed: number; active: number }>
   > {
+    // eslint-disable-next-line no-restricted-syntax -- bounded: dashboard aggregate over the instructor's courses in one period
     const enrollments = await this.prisma.enrollment.findMany({
       where: {
         courseId: { in: courseIds },
@@ -267,6 +269,7 @@ export class InstructorDashboardService {
     period: ResolvedPeriod,
   ): Promise<Record<string, { averageScore: number | null }>> {
     // Get modules and lessons for the courses
+    // eslint-disable-next-line no-restricted-syntax -- bounded: course structure of the instructor's own courses
     const modules = await this.prisma.courseModule.findMany({
       where: { courseId: { in: courseIds } },
       select: { id: true, courseId: true },
@@ -282,6 +285,7 @@ export class InstructorDashboardService {
       return result;
     }
 
+    // eslint-disable-next-line no-restricted-syntax -- bounded: course structure of the instructor's own courses
     const lessons = await this.prisma.lesson.findMany({
       where: { moduleId: { in: moduleIds } },
       select: { id: true, moduleId: true },
@@ -350,6 +354,7 @@ export class InstructorDashboardService {
     courseIds: string[],
     period: ResolvedPeriod,
   ): Promise<Record<string, { averageScore: number | null }>> {
+    // eslint-disable-next-line no-restricted-syntax -- bounded: course structure of the instructor's own courses
     const exams = await this.prisma.exam.findMany({
       where: { courseId: { in: courseIds } },
       select: { id: true, courseId: true },
@@ -416,6 +421,7 @@ export class InstructorDashboardService {
     Record<string, { pending: number; approved: number; rejected: number }>
   > {
     // Get modules and lessons for courses
+    // eslint-disable-next-line no-restricted-syntax -- bounded: course structure of the instructor's own courses
     const modules = await this.prisma.courseModule.findMany({
       where: { courseId: { in: courseIds } },
       select: { id: true, courseId: true },
@@ -434,6 +440,7 @@ export class InstructorDashboardService {
       return result;
     }
 
+    // eslint-disable-next-line no-restricted-syntax -- bounded: course structure of the instructor's own courses
     const lessons = await this.prisma.lesson.findMany({
       where: { moduleId: { in: moduleIds } },
       select: { id: true, moduleId: true },
@@ -453,6 +460,7 @@ export class InstructorDashboardService {
     }
 
     // Get assignment submissions
+    // eslint-disable-next-line no-restricted-syntax -- bounded: dashboard aggregate over the instructor's courses
     const submissions = await this.prisma.assignmentSubmission.findMany({
       where: {
         assignment: {

@@ -70,6 +70,10 @@ export class EngagementReportService {
     const thresholdDays = dto.inactiveDays ?? 14;
 
     const enrollmentWhere = this.buildEnrollmentWhere(scope, dto, period);
+    // The report aggregates every enrollment in the requested scope and
+    // period; it is restricted to admins / the owning instructor and selects
+    // only the columns it needs.
+    // eslint-disable-next-line no-restricted-syntax -- bounded: report aggregate over one scope/period, needs every row
     const enrollments = await this.prisma.enrollment.findMany({
       where: enrollmentWhere,
       select: {
@@ -118,6 +122,8 @@ export class EngagementReportService {
                 currentStreak: true,
                 longestStreak: true,
               },
+              // userId is unique on user_points
+              take: studentIds.length,
             })
           : Promise.resolve(
               [] as Array<{

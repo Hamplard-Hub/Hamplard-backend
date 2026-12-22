@@ -27,6 +27,7 @@ export class BundlesService {
   async create(instructorId: string, instructorAddress: string, dto: CreateBundleDto) {
     const courses = await this.prisma.course.findMany({
       where: { id: { in: dto.courseIds } },
+      take: dto.courseIds.length,
     });
 
     if (courses.length !== dto.courseIds.length) {
@@ -138,9 +139,11 @@ export class BundlesService {
     const allocations = this.allocateBundlePrice(bundle.price, courses);
 
     // Courses the student already owns are skipped, so they don't need checks
+    // At most one enrollment per (student, course).
     const alreadyEnrolled = await this.prisma.enrollment.findMany({
       where: { studentId, courseId: { in: courses.map((c) => c.id) } },
       select: { courseId: true },
+      take: courses.length,
     });
     const alreadyEnrolledIds = new Set(alreadyEnrolled.map((e) => e.courseId));
 
