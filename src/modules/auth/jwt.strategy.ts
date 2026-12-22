@@ -1,12 +1,16 @@
-import { Injectable, Optional, UnauthorizedException } from '@nestjs/common';
+import { Injectable, Logger, Optional, UnauthorizedException } from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { ConfigService } from '@nestjs/config';
 import { AuthUserCacheService } from '../../common/auth-user/auth-user-cache.service';
 import { PrismaService } from '../../common/prisma/prisma.service';
 
+const LAST_ACTIVE_UPDATE_INTERVAL_MS = 5 * 60 * 1000;
+
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
+  private readonly logger = new Logger(JwtStrategy.name);
+
   constructor(
     config: ConfigService,
     // Issue #433 — the throttle guard shares this cached lookup so a role
@@ -61,9 +65,23 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
           throw new UnauthorizedException('Session has expired');
         }
 
+        const now = new Date();
         this.prisma.session
-          .update({ where: { jti }, data: { lastActiveAt: new Date() } })
-          .catch(() => undefined);
+          .updateMany({
+            where: {
+              jti,
+              revokedAt: null,
+              lastActiveAt: { lt: new Date(now.getTime() - LAST_ACTIVE_UPDATE_INTERVAL_MS) },
+            },
+            data: { lastActiveAt: now },
+          })
+          .catch((error: unknown) => {
+            this.logger.debug(
+              `Failed to update lastActiveAt for session ${jti}: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            );
+          });
       }
     }
 
