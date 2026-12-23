@@ -1,10 +1,11 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { NotFoundException, ForbiddenException, BadRequestException } from '@nestjs/common';
-import { UserRole } from '@prisma/client';
+import { NotificationType, UserRole } from '@prisma/client';
 import { LessonsService } from './lessons.service';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AnalyticsService } from '../analytics/analytics.service';
 import { DripScheduleService } from './drip-schedule.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { CdnService } from '../uploads/cdn.service';
 
 describe('LessonsService (Ownership & IDOR Protection)', () => {
@@ -15,6 +16,7 @@ describe('LessonsService (Ownership & IDOR Protection)', () => {
     resyncCourseSchedules: jest.fn().mockResolvedValue(undefined),
   };
   const mockCdn = { signLessonMediaUrl: jest.fn() };
+  const mockNotifications = { notifyUser: jest.fn().mockResolvedValue({}) };
 
   const mockPrisma = {
     course: {
@@ -43,6 +45,7 @@ describe('LessonsService (Ownership & IDOR Protection)', () => {
     enrollment: {
       findUnique: jest.fn(),
       update: jest.fn(),
+      updateMany: jest.fn(),
     },
     lessonProgress: {
       findUnique: jest.fn(),
@@ -61,6 +64,7 @@ describe('LessonsService (Ownership & IDOR Protection)', () => {
         { provide: PrismaService, useValue: mockPrisma },
         { provide: AnalyticsService, useValue: mockAnalytics },
         { provide: DripScheduleService, useValue: mockDripSchedule },
+        { provide: NotificationsService, useValue: mockNotifications },
         { provide: CdnService, useValue: mockCdn },
       ],
     }).compile();
@@ -292,6 +296,56 @@ describe('LessonsService (Ownership & IDOR Protection)', () => {
       expect(mockAnalytics.trackEvent).toHaveBeenCalledWith(
         expect.objectContaining({ eventType: 'lesson_completed' }),
         { userId: 'student-1', source: 'server' },
+      );
+    });
+
+    it('notifies the student and instructor when the course is first completed', async () => {
+      mockPrisma.enrollment.findUnique
+        .mockResolvedValueOnce({
+          id: 'enrollment-1',
+          studentId: 'student-1',
+          courseId: 'course-1',
+          status: 'ACTIVE',
+          course: { modules: [{ lessons: [{ id: 'lesson-1' }] }] },
+        })
+        .mockResolvedValueOnce({ id: 'enrollment-1', status: 'ACTIVE' })
+        .mockResolvedValueOnce({
+          id: 'enrollment-1',
+          studentId: 'student-1',
+          courseId: 'course-1',
+          course: {
+            title: 'Intro to Tailoring',
+            instructor: { id: 'instructor-1' },
+            modules: [{ lessons: [{ id: 'lesson-1' }] }],
+          },
+        });
+      mockDripSchedule.isLessonUnlocked.mockResolvedValue(true);
+      mockPrisma.lessonProgress.findUnique.mockResolvedValue(null);
+      mockPrisma.lessonProgress.upsert.mockResolvedValue({
+        id: 'lp-1',
+        enrollmentId: 'enrollment-1',
+        lessonId: 'lesson-1',
+        completed: true,
+      });
+      mockPrisma.lessonProgress.count.mockResolvedValue(1);
+      mockPrisma.enrollment.updateMany.mockResolvedValue({ count: 1 });
+
+      await service.markLessonComplete('student-1', 'enrollment-1', 'lesson-1', 300);
+
+      expect(mockNotifications.notifyUser).toHaveBeenCalledTimes(2);
+      expect(mockNotifications.notifyUser).toHaveBeenCalledWith(
+        'student-1',
+        NotificationType.COURSE_COMPLETED,
+        'Course completed: Intro to Tailoring',
+        expect.stringContaining('100%'),
+        expect.objectContaining({ courseId: 'course-1', enrollmentId: 'enrollment-1' }),
+      );
+      expect(mockNotifications.notifyUser).toHaveBeenCalledWith(
+        'instructor-1',
+        NotificationType.COURSE_COMPLETED,
+        'A student completed your course',
+        expect.stringContaining('Intro to Tailoring'),
+        expect.objectContaining({ courseId: 'course-1', enrollmentId: 'enrollment-1' }),
       );
     });
   });
