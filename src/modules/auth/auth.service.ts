@@ -247,7 +247,7 @@ export class AuthService {
 
   async refresh(refreshToken: string, deviceMeta?: DeviceMetadata): Promise<TokenPair> {
     const tokens = await this.refreshTokens.rotate(refreshToken);
-    let familyId = (tokens as any).familyId;
+    let familyId = tokens.familyId;
     if (!familyId && tokens.refreshToken) {
       const decodedRefresh = this.jwt.decode(tokens.refreshToken) as { familyId?: string } | null;
       familyId = decodedRefresh?.familyId;

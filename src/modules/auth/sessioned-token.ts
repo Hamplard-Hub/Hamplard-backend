@@ -73,7 +73,7 @@ export async function issueSessionedTokenPair(
   deviceMeta?: DeviceMetadata,
 ): Promise<TokenPair> {
   const tokens = await refreshTokens.issueTokenPair(user);
-  let familyId = (tokens as any).familyId;
+  let familyId = tokens.familyId;
   if (!familyId && tokens.refreshToken) {
     const decodedRefresh = jwt.decode(tokens.refreshToken) as { familyId?: string } | null;
     familyId = decodedRefresh?.familyId;

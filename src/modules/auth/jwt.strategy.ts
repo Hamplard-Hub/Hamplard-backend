@@ -7,6 +7,20 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 
 const LAST_ACTIVE_UPDATE_INTERVAL_MS = 5 * 60 * 1000;
 
+/** Shape of a decoded Hamplard access-token payload. */
+interface JwtPayload {
+  sub?: string;
+  jti?: string;
+  typ?: string;
+  stellarAddress?: string;
+  googleId?: string;
+  role?: string;
+  familyId?: string;
+  generation?: number;
+  exp?: number;
+  iat?: number;
+}
+
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
   private readonly logger = new Logger(JwtStrategy.name);
@@ -25,7 +39,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     });
   }
 
-  async validate(payload: any) {
+  async validate(payload: JwtPayload) {
     if (payload?.typ === 'refresh') {
       throw new UnauthorizedException('Refresh token cannot be used as an access token');
     }
