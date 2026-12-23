@@ -13,7 +13,7 @@ export class QueryPathsDto extends PaginationQueryDto {
   search?: string;
 
   @ApiPropertyOptional({
-    description: 'Status filter — admins only (non-admins always see PUBLISHED)',
+    description: 'Admins can filter by any status. Instructors can request their own DRAFT paths.',
     enum: ['DRAFT', 'PUBLISHED', 'ARCHIVED'],
   })
   @IsOptional()
