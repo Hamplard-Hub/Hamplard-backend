@@ -1,9 +1,14 @@
 import {
   Controller, Get, Post, Patch, Delete, Body, Param, UseGuards, HttpCode, HttpStatus,
+  UseInterceptors, UploadedFile,
 } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { memoryStorage } from 'multer';
+import { ApiTags, ApiOperation, ApiBearerAuth, ApiConsumes } from '@nestjs/swagger';
 import { LessonsService } from './lessons.service';
 import { DripScheduleService } from './drip-schedule.service';
+import { LessonResourcesService } from './lesson-resources.service';
+import { UploadLessonResourceDto } from './dto/upload-lesson-resource.dto';
 import { ConfigureCourseDripDto } from './dto/configure-course-drip.dto';
 import { ConfigureLessonDripDto } from './dto/configure-lesson-drip.dto';
 import { OverrideInstructorDripDto } from './dto/override-instructor-drip.dto';
@@ -28,6 +33,7 @@ export class LessonsController {
   constructor(
     private readonly lessonsService: LessonsService,
     private readonly dripScheduleService: DripScheduleService,
+    private readonly lessonResources: LessonResourcesService,
   ) {}
 
   @Get(':id')
@@ -42,6 +48,55 @@ export class LessonsController {
       await this.dripScheduleService.validateLessonAccess(user, id);
     }
     return this.lessonsService.findLessonForViewer(id);
+  }
+
+  // ----------------------------------------------------------
+  // DOWNLOADABLE RESOURCES (Issue #499)
+  // ----------------------------------------------------------
+
+  @Get(':id/resources')
+  @ApiOperation({
+    summary: 'List downloadable resources of a lesson',
+    description:
+      'Follows the lesson access rules (free preview, or enrolled and drip-unlocked; ' +
+      'course owner and admins always). Each resource carries a short-lived signed downloadUrl.',
+  })
+  listResources(@Param('id') lessonId: string, @CurrentUser() user: any) {
+    return this.lessonResources.list(lessonId, user);
+  }
+
+  @Post(':id/resources')
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.INSTRUCTOR, UserRole.ADMIN)
+  @HttpCode(HttpStatus.CREATED)
+  @UseInterceptors(FileInterceptor('file', {
+    storage: memoryStorage(),
+    // Hard ceiling at multer level (mirrors the document category's default);
+    // the configured per-category limit is enforced by UploadsService.
+    limits: { fileSize: 25 * 1024 * 1024, files: 1 },
+  }))
+  @ApiConsumes('multipart/form-data')
+  @ApiOperation({ summary: 'Upload a downloadable resource (PDF, JPEG, PNG, WebP) to a lesson' })
+  uploadResource(
+    @Param('id') lessonId: string,
+    @UploadedFile() file: Express.Multer.File,
+    @Body() dto: UploadLessonResourceDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.lessonResources.upload(lessonId, file, dto.title, user);
+  }
+
+  @Delete(':id/resources/:resourceId')
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.INSTRUCTOR, UserRole.ADMIN)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Delete a lesson resource and its stored file' })
+  deleteResource(
+    @Param('id') lessonId: string,
+    @Param('resourceId') resourceId: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.lessonResources.remove(lessonId, resourceId, user);
   }
 
   @Post('modules')

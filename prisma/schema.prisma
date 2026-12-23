@@ -599,7 +599,7 @@ model Lesson {
   quizDurationMinutes Int  @default(15)
   thumbnailUrl String?     // URL to auto-generated or manually set thumbnail
   content      String?     // for TEXT type lessons
-  resourceUrl  String?     // downloadable resource
+  resourceUrl  String?     // DEPRECATED (#499): legacy single resource; kept for compatibility, mirrored into `resources`
   position     Int         // ordering within the module
   isFree       Boolean     @default(false) // preview lesson
   // Quiz grading & attempt policy (#236, #238) — enforced server-side only
@@ -619,10 +619,34 @@ model Lesson {
   questions   Question[]
   dripConfig  LessonDripConfig?
   dripUnlocks EnrollmentLessonUnlock[]
+  resources   LessonResource[]
 
   // Issue #581: Course curriculum queries filter by moduleId.
   @@index([moduleId])
   @@map("lessons")
+}
+
+// Issue #499: several downloadable files per lesson. `url` is the stored
+// reference (origin path under /uploads for our own storage, or an external
+// URL for migrated legacy values); downloads are always handed out as signed
+// URLs after the lesson access check. size/type are NULL for migrated legacy
+// rows whose metadata was never recorded.
+model LessonResource {
+  id        String   @id @default(uuid())
+  lessonId  String
+  title     String
+  url       String
+  fileName  String?
+  size      Int?     // bytes
+  type      String?  // MIME type
+  createdAt DateTime @default(now())
+
+  lesson Lesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+
+  // One row per (lesson, file): makes the legacy resourceUrl mirror idempotent.
+  @@unique([lessonId, url])
+  @@index([lessonId, createdAt])
+  @@map("lesson_resources")
 }
 
 model QuizQuestion {

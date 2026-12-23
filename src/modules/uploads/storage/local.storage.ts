@@ -44,6 +44,16 @@ export class LocalStorageDriver implements StorageDriver {
     }
   }
 
+  async deleteFile(relativePath: string): Promise<void> {
+    const absolutePath = this.getAbsolutePath(relativePath);
+    try {
+      await fs.unlink(absolutePath);
+      this.logger.log(`File deleted from local storage: ${relativePath}`);
+    } catch (error: any) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+
   async fileExists(relativePath: string): Promise<boolean> {
     const absolutePath = this.getAbsolutePath(relativePath);
 

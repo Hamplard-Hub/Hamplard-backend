@@ -211,6 +211,15 @@ export class UploadsService {
   }
 
   /**
+   * Deletes a stored file by its origin path (e.g. /uploads/courses/..). Idempotent.
+   * Rejects paths that escape the upload directory.
+   */
+  async deleteStoredFile(originPath: string): Promise<void> {
+    this.resolveStoragePath(originPath); // path-traversal guard
+    await this.storage.deleteFile(this.getRelativePath(originPath));
+  }
+
+  /**
    * Reads a stored file by its origin path (e.g. /uploads/certificates/x.pdf).
    * Returns null when the file does not exist; rejects paths that escape the
    * upload directory.
