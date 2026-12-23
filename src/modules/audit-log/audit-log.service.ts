@@ -6,6 +6,7 @@ import { CronMonitorService } from '../cron-monitor/cron-monitor.service';
 import { DistributedLockService } from '../../common/scheduling/distributed-lock.service';
 import { CreateAuditLogDto } from './dto/create-audit-log.dto';
 import { QueryAuditLogDto } from './dto/query-audit-log.dto';
+import { paginateByCursor, withCursorWhere } from '../../common/dto/cursor-pagination.dto';
 
 @Injectable()
 export class AuditLogService {
@@ -31,11 +32,11 @@ export class AuditLogService {
     });
   }
 
+  /**
+   * Newest-first audit log page using keyset pagination over (createdAt, id)
+   * (Issue #593).
+   */
   async findAll(query: QueryAuditLogDto) {
-    const page = query.page ?? 1;
-    const limit = query.limit ?? 10;
-    const skip = (page - 1) * limit;
-
     const where: any = {};
     if (query.actorId) where.actorId = query.actorId;
     if (query.action) where.action = query.action;
@@ -48,32 +49,23 @@ export class AuditLogService {
       if (query.to) where.createdAt.lte = new Date(query.to);
     }
 
-    const [data, total] = await Promise.all([
-      this.prisma.adminAuditLog.findMany({
-        where,
-        skip,
-        take: limit,
-        orderBy: { createdAt: 'desc' },
-        include: {
-          actor: {
-            select: {
-              id: true,
-              name: true,
-              email: true,
+    return paginateByCursor(
+      { cursor: query.cursor, limit: query.limit, sortField: 'createdAt', defaultLimit: 10 },
+      (args) =>
+        this.prisma.adminAuditLog.findMany({
+          ...args,
+          where: withCursorWhere(where, args.where),
+          include: {
+            actor: {
+              select: {
+                id: true,
+                name: true,
+                email: true,
+              },
             },
           },
-        },
-      }),
-      this.prisma.adminAuditLog.count({ where }),
-    ]);
-
-    return {
-      data,
-      total,
-      page,
-      limit,
-      totalPages: Math.ceil(total / limit),
-    };
+        }),
+    );
   }
 
   /**

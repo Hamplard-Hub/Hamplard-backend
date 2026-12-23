@@ -5,6 +5,7 @@ import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { Roles, RolesGuard } from '../../common/guards/roles.guard';
 import { AuditLogService } from './audit-log.service';
 import { QueryAuditLogDto } from './dto/query-audit-log.dto';
+import { ApiCursorPaginatedResponse } from '../../common/dto/cursor-pagination.dto';
 
 @ApiTags('audit-log')
 @ApiBearerAuth()
@@ -15,7 +16,8 @@ export class AuditLogController {
 
   @Get()
   @Roles(UserRole.ADMIN)
-  @ApiOperation({ summary: 'Get paginated and filtered admin audit logs' })
+  @ApiOperation({ summary: 'Get cursor-paginated and filtered admin audit logs' })
+  @ApiCursorPaginatedResponse()
   findAll(@Query() query: QueryAuditLogDto) {
     return this.auditLogService.findAll(query);
   }

@@ -3,6 +3,9 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { CronJobStatus, Prisma } from '@prisma/client';
 import { QueryCronRunsDto } from './dto/query-cron-runs.dto';
 
+/** Max stale RUNNING rows listed / failed per cleanup pass (Issue #592). */
+export const STALE_RUNS_BATCH_SIZE = 500;
+
 export interface CronRunHandle {
   /** Call this when the job finishes successfully */
   success(message?: string, metadata?: Record<string, unknown>): Promise<void>;
@@ -177,9 +180,15 @@ export class CronMonitorService {
   async getStats() {
     const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000); // 30 days
 
-    const runs = await this.prisma.cronJobRun.findMany({
+    // Aggregate in the database instead of loading every run of the last 30
+    // days into memory (Issue #592) — the sampled event poller alone writes
+    // thousands of rows per month.
+    const buckets = await this.prisma.cronJobRun.groupBy({
+      by: ['jobName', 'status'],
       where: { startedAt: { gte: since } },
-      orderBy: { startedAt: 'desc' },
+      _count: { _all: true, durationMs: true },
+      _sum: { durationMs: true },
+      _max: { startedAt: true },
     });
 
     // Group by jobName
@@ -200,9 +209,9 @@ export class CronMonitorService {
       }
     >();
 
-    for (const run of runs) {
-      if (!grouped.has(run.jobName)) {
-        grouped.set(run.jobName, {
+    for (const bucket of buckets) {
+      if (!grouped.has(bucket.jobName)) {
+        grouped.set(bucket.jobName, {
           total: 0,
           success: 0,
           failed: 0,
@@ -216,34 +225,39 @@ export class CronMonitorService {
           lastError: null,
         });
       }
-      const g = grouped.get(run.jobName)!;
-      g.total++;
+      const g = grouped.get(bucket.jobName)!;
+      const count = bucket._count._all;
+      const latest = bucket._max.startedAt;
+      g.total += count;
 
-      switch (run.status) {
-        case CronJobStatus.SUCCESS: g.success++; break;
-        case CronJobStatus.FAILED:  g.failed++;  break;
-        case CronJobStatus.SKIPPED: g.skipped++; break;
-        case CronJobStatus.RUNNING: g.running++; break;
+      switch (bucket.status) {
+        case CronJobStatus.SUCCESS: g.success += count; break;
+        case CronJobStatus.FAILED:  g.failed += count;  break;
+        case CronJobStatus.SKIPPED: g.skipped += count; break;
+        case CronJobStatus.RUNNING: g.running += count; break;
       }
 
-      if (run.durationMs != null) {
-        g.totalDurationMs += run.durationMs;
-        g.durationCount++;
-      }
+      g.totalDurationMs += bucket._sum.durationMs ?? 0;
+      g.durationCount += bucket._count.durationMs;
 
-      if (!g.lastRun || run.startedAt > g.lastRun) g.lastRun = run.startedAt;
-
-      if (run.status === CronJobStatus.SUCCESS) {
-        if (!g.lastSuccess || run.startedAt > g.lastSuccess)
-          g.lastSuccess = run.startedAt;
-      }
-      if (run.status === CronJobStatus.FAILED) {
-        if (!g.lastFailure || run.startedAt > g.lastFailure) {
-          g.lastFailure = run.startedAt;
-          g.lastError = run.error;
-        }
-      }
+      if (latest && (!g.lastRun || latest > g.lastRun)) g.lastRun = latest;
+      if (bucket.status === CronJobStatus.SUCCESS) g.lastSuccess = latest;
+      if (bucket.status === CronJobStatus.FAILED) g.lastFailure = latest;
     }
+
+    // One small lookup per failing job for its most recent error message.
+    await Promise.all(
+      Array.from(grouped.entries())
+        .filter(([, g]) => g.lastFailure)
+        .map(async ([jobName, g]) => {
+          const lastFailed = await this.prisma.cronJobRun.findFirst({
+            where: { jobName, status: CronJobStatus.FAILED, startedAt: { gte: since } },
+            orderBy: { startedAt: 'desc' },
+            select: { error: true },
+          });
+          g.lastError = lastFailed?.error ?? null;
+        }),
+    );
 
     return Array.from(grouped.entries())
       .map(([jobName, g]) => ({
@@ -282,6 +296,8 @@ export class CronMonitorService {
         startedAt: { lt: threshold },
       },
       orderBy: { startedAt: 'asc' },
+      // Cleanup runs every few minutes, so a backlog drains over a few ticks.
+      take: STALE_RUNS_BATCH_SIZE,
     });
   }
 

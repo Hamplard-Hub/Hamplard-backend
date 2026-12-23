@@ -73,21 +73,19 @@ describe('AuditLogService', () => {
   });
 
   describe('findAll', () => {
-    it('should return paginated results', async () => {
-      const mockData = [{ id: 'log-1' }];
+    it('should return a cursor page', async () => {
+      const mockData = [{ id: 'log-1', createdAt: new Date() }];
       mockPrisma.adminAuditLog.findMany.mockResolvedValue(mockData);
-      mockPrisma.adminAuditLog.count.mockResolvedValue(1);
 
-      const query = { page: 1, limit: 10 };
+      const query = { limit: 10 };
       const result = await service.findAll(query);
 
       expect(prisma.adminAuditLog.findMany).toHaveBeenCalledWith(expect.objectContaining({
-        skip: 0,
-        take: 10,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take: 11,
       }));
-      expect(result.data).toEqual(mockData);
-      expect(result.total).toBe(1);
-      expect(result.totalPages).toBe(1);
+      expect(result.items).toEqual(mockData);
+      expect(result.nextCursor).toBeNull();
     });
   });
 

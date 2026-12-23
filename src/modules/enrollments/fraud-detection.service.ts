@@ -64,6 +64,9 @@ const RULES = {
   DUPLICATE_COURSE_PURCHASE:   'DUPLICATE_COURSE_PURCHASE',
 } as const;
 
+/** Recent flags returned with a student's risk profile (Issue #592). */
+const RISK_PROFILE_RECENT_FLAGS = 50;
+
 // ---------------------------------------------------------------------------
 // Service
 // ---------------------------------------------------------------------------
@@ -300,10 +303,13 @@ export class FraudDetectionService {
    * Useful for admin user-profile pages.
    */
   async getStudentRiskProfile(studentId: string) {
-    const [flags, confirmedCount, heldCount] = await this.prisma.$transaction([
+    // Only the most recent flags are returned; totals and the max score are
+    // aggregated in the database so they still cover every flag (Issue #592).
+    const [flags, totalFlags, maxScoreAgg, confirmedCount, heldCount] = await this.prisma.$transaction([
       this.prisma.enrollmentFraudFlag.findMany({
         where: { studentId },
         orderBy: { createdAt: 'desc' },
+        take: RISK_PROFILE_RECENT_FLAGS,
         select: {
           id:        true,
           riskScore: true,
@@ -313,6 +319,11 @@ export class FraudDetectionService {
           createdAt: true,
         },
       }),
+      this.prisma.enrollmentFraudFlag.count({ where: { studentId } }),
+      this.prisma.enrollmentFraudFlag.aggregate({
+        where: { studentId },
+        _max: { riskScore: true },
+      }),
       this.prisma.enrollmentFraudFlag.count({
         where: { studentId, status: FraudFlagStatus.CONFIRMED },
       }),
@@ -321,13 +332,11 @@ export class FraudDetectionService {
       }),
     ]);
 
-    const maxScore = flags.length
-      ? Math.max(...flags.map((f) => f.riskScore))
-      : 0;
+    const maxScore = maxScoreAgg._max.riskScore ?? 0;
 
     return {
       studentId,
-      totalFlags:     flags.length,
+      totalFlags,
       confirmedFraud: confirmedCount,
       heldCount,
       maxRiskScore:   maxScore,

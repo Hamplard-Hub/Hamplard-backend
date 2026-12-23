@@ -27,6 +27,15 @@ export class EventsController {
     return this.eventsService.findAll(query.courseId, query.page, query.limit);
   }
 
+  @Get('decoding-stats')
+  @Roles(UserRole.ADMIN)
+  @ApiOperation({
+    summary: 'Unknown and undecodable contract events seen since the poller started',
+  })
+  getDecodingStats() {
+    return this.eventsService.getDecodingStats();
+  }
+
   @Get('dead-lettered')
   @Roles(UserRole.ADMIN)
   @ApiOperation({ summary: 'List chain events that exhausted automatic retries' })

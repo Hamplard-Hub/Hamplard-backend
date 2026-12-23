@@ -17,6 +17,20 @@ import { CronMonitorService } from '../cron-monitor/cron-monitor.service';
 import { PathCertificatesService } from '../certificates/path-certificates.service';
 import { NotificationType } from '@prisma/client';
 import { Address, scValToNative, xdr } from '@stellar/stellar-sdk';
+import * as Sentry from '@sentry/node';
+import {
+  CertificateIssuedEvent,
+  CertificateRevokedEvent,
+  ContractEventDecodeError,
+  CourseCompletedEvent,
+  CourseIdEvent,
+  CourseRegisteredEvent,
+  DecodedContractEvent,
+  StudentEnrolledEvent,
+  UnknownContractEventError,
+  decodeContractEvent,
+  parseEventVersion,
+} from './decoders/contract-event-decoders';
 
 /** Fixed primary key for the singleton poller checkpoint row. */
 export const EVENT_POLLER_CHECKPOINT_KEY = 'stellar-event-poller';
@@ -54,6 +68,16 @@ export interface CheckpointStatus {
   healthy: boolean;
 }
 
+/** Counters for events the decoders could not handle (Issue #597). */
+export interface EventDecodingStats {
+  /** Events whose name has no registered decoder, keyed by event name. */
+  unknownEvents: Record<string, number>;
+  /** Known events whose payload failed to decode, keyed by event name. */
+  decodeFailures: Record<string, number>;
+  lastFailureAt: Date | null;
+  lastFailure: string | null;
+}
+
 /**
  * EventsService
  *
@@ -68,6 +92,11 @@ export interface CheckpointStatus {
  *   - certificate_revoked  → update DB flag
  *   - course_paused        → update course status
  *   - course_archived      → update course status
+ *
+ * Payloads are decoded by the versioned decoders in
+ * `decoders/contract-event-decoders.ts` (Issue #597). Unknown or undecodable
+ * events are counted, alerted (log + Sentry) and dead-lettered rather than
+ * skipped; see getDecodingStats() / GET /events/decoding-stats.
  *
  * The event cursor is persisted after each event. Once all available pages are
  * drained, the checkpoint moves to the next ledger and clears the cursor.
@@ -87,6 +116,12 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
   private lastWriteError: string | null = null;
   private lastPolledAt: Date | null = null;
   private pollExecutionCount = 0;
+
+  // Decoder failure counters (Issue #597) — exposed via getDecodingStats().
+  private readonly unknownEventCounts = new Map<string, number>();
+  private readonly decodeFailureCounts = new Map<string, number>();
+  private lastDecodeFailureAt: Date | null = null;
+  private lastDecodeFailure: string | null = null;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -402,14 +437,19 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
   private async processEvent(event: any): Promise<boolean> {
     const eventName = this.extractEventName(event);
     const payload   = this.extractPayload(event);
+    const eventVersion = this.resolveEventVersion(
+      eventName,
+      payload,
+      this.extractEventVersion(event),
+    );
 
-    const chainEventId = await this.saveRawEvent(eventName, event, payload);
+    const chainEventId = await this.saveRawEvent(eventName, event, payload, eventVersion);
     if (chainEventId === null) {
       // Duplicate event — already ingested and handled on a previous run.
       return false;
     }
 
-    await this.runEventHandler(chainEventId, eventName, payload, 0);
+    await this.runEventHandler(chainEventId, eventName, payload, 0, eventVersion);
     return true;
   }
 
@@ -418,18 +458,34 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
     eventName: string,
     payload: any,
     attemptCount: number,
+    eventVersion: number | null = null,
   ) {
+    let decoded: DecodedContractEvent<any>;
     try {
-      switch (eventName) {
-        case 'course_registered':    await this.handleCourseRegistered(payload); break;
-        case 'course_approved':      await this.handleCourseApproved(payload); break;
-        case 'course_paused':        await this.handleCoursePaused(payload); break;
-        case 'course_archived':      await this.handleCourseArchived(payload); break;
-        case 'student_enrolled':     await this.handleStudentEnrolled(payload); break;
-        case 'course_completed':     await this.handleCourseCompleted(payload); break;
-        case 'certificate_issued':   await this.handleCertificateIssued(payload); break;
-        case 'certificate_revoked':  await this.handleCertificateRevoked(payload); break;
-        default: this.logger.warn(`Unknown event: ${eventName}`);
+      decoded = decodeContractEvent(eventName, payload, eventVersion);
+    } catch (error) {
+      // Issue #597 — unknown or undecodable events are never silently
+      // skipped: they are counted, alerted and dead-lettered straight away
+      // (decoding is deterministic, so automatic retries cannot help). An
+      // admin can retry them once a decoder for the new shape is deployed.
+      await this.recordDecodeFailure(id, eventName, error);
+      return;
+    }
+
+    try {
+      const data = decoded.data;
+      switch (decoded.name) {
+        case 'course_registered':    await this.handleCourseRegistered(data); break;
+        case 'course_approved':      await this.handleCourseApproved(data); break;
+        case 'course_paused':        await this.handleCoursePaused(data); break;
+        case 'course_archived':      await this.handleCourseArchived(data); break;
+        case 'student_enrolled':     await this.handleStudentEnrolled(data); break;
+        case 'course_completed':     await this.handleCourseCompleted(data); break;
+        case 'certificate_issued':   await this.handleCertificateIssued(data); break;
+        case 'certificate_revoked':  await this.handleCertificateRevoked(data); break;
+        default:
+          // A decoder exists but no handler was wired up — treat as a bug.
+          throw new Error(`No handler registered for decoded event ${decoded.name}`);
       }
       await this.markEventProcessed(id, true, null);
     } catch (error) {
@@ -437,6 +493,53 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
       this.logger.error(`Handler for ${eventName} failed: ${message}`);
       await this.recordHandlerFailure(id, message, attemptCount + 1);
     }
+  }
+
+  /**
+   * Count and alert on an event the decoders rejected, then dead-letter it.
+   */
+  private async recordDecodeFailure(id: string, eventName: string, error: unknown) {
+    const unknown = error instanceof UnknownContractEventError;
+    const message = error instanceof Error ? error.message : String(error);
+    const counts = unknown ? this.unknownEventCounts : this.decodeFailureCounts;
+    const total = (counts.get(eventName) ?? 0) + 1;
+    counts.set(eventName, total);
+    this.lastDecodeFailureAt = new Date();
+    this.lastDecodeFailure = message;
+
+    this.logger.error(
+      `[ALERT] ${unknown ? 'Unknown contract event' : 'Contract event decoding failed'}: ` +
+        `${message} (chainEvent=${id}, occurrences=${total})`,
+    );
+    Sentry.captureMessage(
+      unknown ? 'Unknown contract event' : 'Contract event decoding failed',
+      {
+        level: 'error',
+        tags: {
+          component: 'event-poller',
+          eventName,
+          reason: unknown ? 'unknown_event' : 'decode_failure',
+        },
+        extra: {
+          chainEventId: id,
+          message,
+          occurrences: total,
+          ...(error instanceof ContractEventDecodeError && { version: error.version }),
+        },
+      },
+    );
+
+    await this.recordHandlerFailure(id, message, MAX_HANDLER_ATTEMPTS);
+  }
+
+  /** Unknown / undecodable event counters since process start (Issue #597). */
+  getDecodingStats(): EventDecodingStats {
+    return {
+      unknownEvents: Object.fromEntries(this.unknownEventCounts),
+      decodeFailures: Object.fromEntries(this.decodeFailureCounts),
+      lastFailureAt: this.lastDecodeFailureAt,
+      lastFailure: this.lastDecodeFailure,
+    };
   }
 
   async retryFailedEvents() {
@@ -457,6 +560,7 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
           event.eventName,
           event.payload,
           event.attemptCount,
+          event.eventVersion ?? null,
         );
       }
     } catch (error) {
@@ -511,7 +615,13 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
       where: { id },
       data: { attemptCount: 0, retryAt: null },
     });
-    await this.runEventHandler(id, event.eventName, event.payload, 0);
+    await this.runEventHandler(
+      id,
+      event.eventName,
+      event.payload,
+      0,
+      event.eventVersion ?? null,
+    );
     return this.prisma.chainEvent.findUnique({ where: { id } });
   }
 
@@ -519,14 +629,12 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
   // EVENT HANDLERS
   // ----------------------------------------------------------
 
-  private async handleCourseRegistered(payload: any) {
-    const courseId = String(payload);
-    this.logger.log(`Course registered on-chain: ${courseId}`);
+  private async handleCourseRegistered(event: CourseRegisteredEvent) {
+    this.logger.log(`Course registered on-chain: ${event.courseId}`);
     // No DB update needed — course was created via POST /courses already
   }
 
-  private async handleCourseApproved(payload: any) {
-    const courseId = String(payload);
+  private async handleCourseApproved({ courseId }: CourseIdEvent) {
     this.logger.log(`Course approved on-chain: ${courseId}`);
     // Sync status — safety net for cases where admin called approve_course
     // on-chain without going through the backend endpoint. Issue #232: the
@@ -534,38 +642,29 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
     await this.courses.approveCourse(courseId);
   }
 
-  private async handleCoursePaused(payload: any) {
-    const courseId = String(payload);
+  private async handleCoursePaused({ courseId }: CourseIdEvent) {
     this.logger.log(`Course paused on-chain: ${courseId}`);
     await this.courses.pauseCourse(courseId);
   }
 
-  private async handleCourseArchived(payload: any) {
-    const courseId = String(payload);
+  private async handleCourseArchived({ courseId }: CourseIdEvent) {
     this.logger.log(`Course archived on-chain: ${courseId}`);
     await this.courses.archiveCourse(courseId);
   }
 
-  private async handleStudentEnrolled(payload: any) {
-    // Payload: (course_id, student_address, amount_paid)
-    const [courseId, studentAddress, amountPaid] = Array.isArray(payload)
-      ? payload
-      : [payload, null, null];
-
+  private async handleStudentEnrolled({ courseId, student: studentAddress }: StudentEnrolledEvent) {
     this.logger.log(`Student enrolled on-chain: ${studentAddress} → ${courseId}`);
     // Issue #231 — EnrollmentsService.create() (POST /enrollments) owns the
     // enrollment row and the totalEnrollments/totalRevenue increment. This
     // handler only reconciles, so a (student, course) pair is never counted
     // twice — including when the same event is replayed after a restart.
-    if (!courseId || !studentAddress) return;
-
     const student = await this.prisma.user.findUnique({
-      where: { stellarAddress: String(studentAddress) },
+      where: { stellarAddress: studentAddress },
       select: { id: true },
     });
     const enrollment = student
       ? await this.prisma.enrollment.findUnique({
-          where: { studentId_courseId: { studentId: student.id, courseId: String(courseId) } },
+          where: { studentId_courseId: { studentId: student.id, courseId } },
           select: { id: true },
         })
       : null;
@@ -585,25 +684,21 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
     );
   }
 
-  private async handleCourseCompleted(payload: any) {
-    // Payload: (course_id, student_address)
-    const [courseId, studentAddress] = Array.isArray(payload) ? payload : [payload, null];
+  private async handleCourseCompleted({ courseId, student: studentAddress }: CourseCompletedEvent) {
     this.logger.log(`Course completed on-chain: ${studentAddress} completed ${courseId}`);
-
-    if (!studentAddress) return;
 
     // Find the student and update enrollment status
     const student = await this.prisma.user.findUnique({
-      where: { stellarAddress: String(studentAddress) },
+      where: { stellarAddress: studentAddress },
     });
     if (!student) return;
 
     await this.prisma.enrollment.updateMany({
-      where: { studentId: student.id, courseId: String(courseId) },
+      where: { studentId: student.id, courseId },
       data: { status: 'COMPLETED', completedAt: new Date(), progressPercent: 100 },
     });
 
-    await this.pathCertificates?.issueForCompletedCourse(student.id, String(courseId));
+    await this.pathCertificates?.issueForCompletedCourse(student.id, courseId);
 
     await this.notifications.notifyUser(
       student.id,
@@ -614,32 +709,28 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
     );
   }
 
-  private async handleCertificateIssued(payload: any) {
-    // Payload: (certificate_id, student_address, course_id)
-    const [certificateId, studentAddress, courseId] = Array.isArray(payload)
-      ? payload
-      : [payload, null, null];
-
+  private async handleCertificateIssued({
+    certificateId,
+    student: studentAddress,
+    courseId,
+  }: CertificateIssuedEvent) {
     this.logger.log(`Certificate issued on-chain: ${certificateId}`);
 
-    if (studentAddress) {
-      const student = await this.prisma.user.findUnique({
-        where: { stellarAddress: String(studentAddress) },
-      });
-      if (student) {
-        await this.notifications.notifyUser(
-          student.id,
-          NotificationType.CERTIFICATE_ISSUED,
-          '🎓 Your certificate is on-chain!',
-          `Your certificate (ID: ${certificateId}) has been permanently recorded on the Stellar blockchain.`,
-          { certificateId, courseId },
-        );
-      }
+    const student = await this.prisma.user.findUnique({
+      where: { stellarAddress: studentAddress },
+    });
+    if (student) {
+      await this.notifications.notifyUser(
+        student.id,
+        NotificationType.CERTIFICATE_ISSUED,
+        '🎓 Your certificate is on-chain!',
+        `Your certificate (ID: ${certificateId}) has been permanently recorded on the Stellar blockchain.`,
+        { certificateId, courseId },
+      );
     }
   }
 
-  private async handleCertificateRevoked(payload: any) {
-    const certificateId = String(payload);
+  private async handleCertificateRevoked({ certificateId }: CertificateRevokedEvent) {
     this.logger.log(`Certificate revoked on-chain: ${certificateId}`);
     await this.prisma.certificate.updateMany({
       where: { id: certificateId },
@@ -663,6 +754,44 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
   private extractPayload(event: any): any {
     try {
       return event.value == null ? null : this.normalizePayload(this.decodeScVal(event.value));
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Explicit event version carried in the second topic as `v<N>`, e.g. topics `[symbol("course_registered"), symbol("v2")]`.
+   * Returns null when the contract did not tag the event.
+   */
+  private extractEventVersion(event: any): number | null {
+    try {
+      const topic = event.topic?.[1];
+      if (topic == null) return null;
+      const value = this.decodeScVal(topic);
+      // Only a `v`-prefixed marker counts: other topics (ids, addresses) may
+      // legitimately be numeric.
+      return typeof value === 'string' && /^v\d+$/i.test(value)
+        ? parseEventVersion(value)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The payload version to persist with the raw event: the explicit topic
+   * version when present, otherwise the one the decoder detects from the
+   * payload shape. Persisting it keeps retries on the same layout. Decode
+   * errors are reported later by runEventHandler, so they are ignored here.
+   */
+  private resolveEventVersion(
+    eventName: string,
+    payload: any,
+    explicitVersion: number | null,
+  ): number | null {
+    if (explicitVersion !== null) return explicitVersion;
+    try {
+      return decodeContractEvent(eventName, payload).version;
     } catch {
       return null;
     }
@@ -702,10 +831,13 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
     eventName: string,
     event: any,
     payload: any,
+    eventVersion: number | null = null,
   ): Promise<string | null> {
     try {
       const courseId = typeof payload === 'string' ? payload :
-        Array.isArray(payload) && typeof payload[0] === 'string' ? payload[0] : null;
+        Array.isArray(payload) && typeof payload[0] === 'string' ? payload[0] :
+        payload && typeof payload === 'object' && typeof (payload.course_id ?? payload.courseId) === 'string'
+          ? (payload.course_id ?? payload.courseId) : null;
 
       const eventId = this.extractEventId(event);
       const txHash = event.txHash ?? '';
@@ -719,6 +851,7 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
           eventId,
           eventIndex,
           payload:  payload ?? {},
+          eventVersion,
           courseId: courseId || undefined,
         },
       });

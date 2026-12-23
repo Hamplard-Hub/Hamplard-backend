@@ -110,12 +110,15 @@ export class QueryAnalyticsEventsDto {
   @IsDateString()
   to?: string;
 
-  @ApiPropertyOptional({ default: 1 })
+  @ApiPropertyOptional({
+    description: 'Opaque cursor from the previous page\'s `nextCursor`. Omit for the first page.',
+  })
   @IsOptional()
-  @Type(() => Number)
-  page?: number;
+  @IsString()
+  @MaxLength(512)
+  cursor?: string;
 
-  @ApiPropertyOptional({ default: 50 })
+  @ApiPropertyOptional({ default: 50, minimum: 1, maximum: 200 })
   @IsOptional()
   @Type(() => Number)
   limit?: number;

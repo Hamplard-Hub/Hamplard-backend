@@ -23,6 +23,7 @@ import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { Roles, RolesGuard } from '../../common/guards/roles.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { AnalyticsService } from './analytics.service';
+import { ApiCursorPaginatedResponse } from '../../common/dto/cursor-pagination.dto';
 import {
   BatchTrackAnalyticsEventsDto,
   QueryAnalyticsEventsDto,
@@ -87,7 +88,8 @@ export class AnalyticsController {
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(UserRole.ADMIN)
-  @ApiOperation({ summary: 'Query raw analytics events (admin only)' })
+  @ApiOperation({ summary: 'Query raw analytics events (admin only, cursor-paginated)' })
+  @ApiCursorPaginatedResponse()
   queryRawEvents(@Query() query: QueryAnalyticsEventsDto) {
     return this.analyticsService.queryRawEvents(query);
   }
