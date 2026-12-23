@@ -6,6 +6,7 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { CronMonitorService } from '../cron-monitor/cron-monitor.service';
 import { DistributedLockService } from '../../common/scheduling/distributed-lock.service';
 import { LeaderboardQueryDto, LeaderboardScope } from './dto/leaderboard-query.dto';
+import { ShutdownAwareCron } from '../../common/shutdown/shutdown-aware-cron';
 
 export interface LeaderboardEntry {
   userId: string;
@@ -40,14 +41,16 @@ interface StudentPointsRow {
 }
 
 @Injectable()
-export class LeaderboardService {
+export class LeaderboardService extends ShutdownAwareCron {
   private readonly logger = new Logger(LeaderboardService.name);
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly lockService: DistributedLockService,
     @Optional() private readonly cronMonitor?: CronMonitorService,
-  ) {}
+  ) {
+    super();
+  }
 
   async getLeaderboard(query: LeaderboardQueryDto) {
     if (query.scope === LeaderboardScope.COURSE && !query.courseId) {
@@ -101,18 +104,20 @@ export class LeaderboardService {
 
   @Cron(CronExpression.EVERY_HOUR)
   async handlePeriodicRecalculation() {
-    const doRecalculate = async () => {
-      return this.lockService.withLock('leaderboard-recalculation', 1 * 60 * 60 * 1000, async () => {
-        this.logger.log('Starting periodic leaderboard ranking recalculation...');
-        await this.recalculateRankings();
-        this.logger.log('Periodic leaderboard ranking recalculation completed.');
-      });
-    };
+    await this.runCron('handlePeriodicRecalculation', async () => {
+      const doRecalculate = async () => {
+        return this.lockService.withLock('leaderboard-recalculation', 1 * 60 * 60 * 1000, async () => {
+          this.logger.log('Starting periodic leaderboard ranking recalculation...');
+          await this.recalculateRankings();
+          this.logger.log('Periodic leaderboard ranking recalculation completed.');
+        });
+      };
 
-    if (this.cronMonitor) {
-      return this.cronMonitor.run('leaderboard-recalculation', doRecalculate);
-    }
-    return doRecalculate();
+      if (this.cronMonitor) {
+        return this.cronMonitor.run('leaderboard-recalculation', doRecalculate);
+      }
+      return doRecalculate();
+      });
   }
 
   async recalculateRankings() {

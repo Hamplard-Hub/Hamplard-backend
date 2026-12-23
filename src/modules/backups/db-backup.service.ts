@@ -24,6 +24,7 @@ import {
 } from '@aws-sdk/client-s3';
 import { DB_BACKUP_S3_CLIENT } from './backups.constants';
 import { getBooleanConfig } from '../../common/config/env.util';
+import { ShutdownAwareCron } from '../../common/shutdown/shutdown-aware-cron';
 
 export type BackupRunState = 'SUCCESS' | 'FAILED' | 'SKIPPED';
 
@@ -63,7 +64,7 @@ interface DatabaseConnection {
 }
 
 @Injectable()
-export class DbBackupService {
+export class DbBackupService extends ShutdownAwareCron {
   private readonly logger = new Logger(DbBackupService.name);
   private backupInProgress = false;
   private lastRunStatus: BackupRunStatus | null = null;
@@ -73,19 +74,23 @@ export class DbBackupService {
     @Inject(DB_BACKUP_S3_CLIENT) private readonly s3Client: S3Client,
     private readonly lockService: DistributedLockService,
     @Optional() private readonly cronMonitor?: CronMonitorService,
-  ) {}
+  ) {
+    super();
+  }
 
   @Cron('0 0 2 * * *', {
     name: 'nightly-database-backup',
     timeZone: 'UTC',
   })
   async handleScheduledBackup(): Promise<BackupRunStatus> {
-    return this.lockService.withLock('nightly-database-backup', 2 * 60 * 60 * 1000, async () => {
-      if (this.cronMonitor) {
-        return this.cronMonitor.run('nightly-database-backup', () => this.runBackup());
-      }
-      return this.runBackup();
-    });
+    await this.runCron('handleScheduledBackup', async () => {
+      return this.lockService.withLock('nightly-database-backup', 2 * 60 * 60 * 1000, async () => {
+        if (this.cronMonitor) {
+          return this.cronMonitor.run('nightly-database-backup', () => this.runBackup());
+        }
+        return this.runBackup();
+      });
+      });
   }
 
   async runBackup(): Promise<BackupRunStatus> {
@@ -125,6 +130,9 @@ export class DbBackupService {
       const dumpStartedAt = Date.now();
       await this.createDump(connection, dumpPath);
       dumpDurationMs = Date.now() - dumpStartedAt;
+      if (this.isShuttingDown) {
+        return this.recordSkippedRun(startedAt, 'Shutdown requested before backup upload');
+      }
 
       const dumpStats = await stat(dumpPath);
       if (!dumpStats.isFile() || dumpStats.size === 0) {
@@ -509,11 +517,15 @@ export class DbBackupService {
       continuationToken = response.IsTruncated
         ? response.NextContinuationToken
         : undefined;
-    } while (continuationToken);
+    } while (continuationToken && !this.isShuttingDown);
 
-    this.logger.log(
-      `Database backup retention completed: deleted ${deletedCount} object(s) older than ${retentionDays} day(s)`,
-    );
+    if (this.isShuttingDown && continuationToken) {
+      this.logger.warn('Backup retention stopped because shutdown is in progress');
+    } else {
+      this.logger.log(
+        `Database backup retention completed: deleted ${deletedCount} object(s) older than ${retentionDays} day(s)`,
+      );
+    }
   }
 
   private parseDatabaseUrl(databaseUrl: string): DatabaseConnection {

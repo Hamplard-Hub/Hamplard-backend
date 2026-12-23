@@ -1,3 +1,4 @@
+import { ShutdownAwareCron } from '../../common/shutdown/shutdown-aware-cron';
 import { Injectable, NotFoundException, ForbiddenException, Logger, BadRequestException, Optional } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../../common/prisma/prisma.service';
@@ -19,7 +20,7 @@ const MAX_NOTIFICATION_BATCHES_PER_TICK = 50;
 const DRIP_RESYNC_BATCH_SIZE = 500;
 
 @Injectable()
-export class DripScheduleService {
+export class DripScheduleService extends ShutdownAwareCron {
   private readonly logger = new Logger(DripScheduleService.name);
 
   constructor(
@@ -28,7 +29,9 @@ export class DripScheduleService {
     private readonly lockService: DistributedLockService,
     @Optional() private readonly cronMonitor?: CronMonitorService,
     @Optional() private readonly queueService?: QueueService,
-  ) {}
+  ) {
+    super();
+  }
 
   /**
    * Configure drip schedule pacing for a course (Instructor / Admin).
@@ -611,95 +614,97 @@ export class DripScheduleService {
    */
   @Cron('0 */10 * * * *')
   async notifyNewlyUnlockedLessons() {
-    const doNotify = async () => {
-      return this.lockService.withLock('drip-schedule-notify', 10 * 60 * 1000, async () => {
-        const now = new Date();
-        let totalProcessed = 0;
+    await this.runCron('notifyNewlyUnlockedLessons', async () => {
+      const doNotify = async () => {
+        return this.lockService.withLock('drip-schedule-notify', 10 * 60 * 1000, async () => {
+          const now = new Date();
+          let totalProcessed = 0;
 
-        for (let batch = 0; batch < MAX_NOTIFICATION_BATCHES_PER_TICK; batch++) {
-          const pendingUnlocks = await this.prisma.enrollmentLessonUnlock.findMany({
-            where: {
-              unlockAt: { lte: now },
-              notifiedAt: null,
-              notificationAttempts: { lt: MAX_NOTIFICATION_ATTEMPTS },
-            },
-            include: {
-              enrollment: {
-                select: { studentId: true, enrolledAt: true, course: { select: { title: true } } },
+          for (let batch = 0; batch < MAX_NOTIFICATION_BATCHES_PER_TICK; batch++) {
+            const pendingUnlocks = await this.prisma.enrollmentLessonUnlock.findMany({
+              where: {
+                unlockAt: { lte: now },
+                notifiedAt: null,
+                notificationAttempts: { lt: MAX_NOTIFICATION_ATTEMPTS },
               },
-              lesson: { select: { title: true } },
-            },
-            orderBy: { unlockAt: 'asc' },
-            take: NOTIFICATION_BATCH_SIZE,
-          });
-
-          if (pendingUnlocks.length === 0) break;
-
-        for (const unlock of pendingUnlocks) {
-          totalProcessed++;
-
-          // Skip immediate unlocks from non-drip courses: their unlockAt equals
-          // the enrollment date, so they were available from the start (#266).
-          if (unlock.unlockAt <= unlock.enrollment.enrolledAt) {
-            await this.prisma.enrollmentLessonUnlock.update({
-              where: { id: unlock.id },
-              data: { notifiedAt: now, notificationAttempts: 0 },
+              include: {
+                enrollment: {
+                  select: { studentId: true, enrolledAt: true, course: { select: { title: true } } },
+                },
+                lesson: { select: { title: true } },
+              },
+              orderBy: { unlockAt: 'asc' },
+              take: NOTIFICATION_BATCH_SIZE,
             });
-            continue;
-          }
 
-          try {
-            await this.notifications.notifyUser(
-              unlock.enrollment.studentId,
-              NotificationType.LESSON_UNLOCKED,
-              'New Lesson Unlocked! 🔓',
-              `Lesson "${unlock.lesson.title}" in "${unlock.enrollment.course.title}" is now available to learn.`,
-              { lessonId: unlock.lessonId, courseTitle: unlock.enrollment.course.title },
-            );
+            if (pendingUnlocks.length === 0) break;
 
-            await this.prisma.enrollmentLessonUnlock.update({
-              where: { id: unlock.id },
-              data: { notifiedAt: now, notificationAttempts: 0 },
-            });
-          } catch (err: any) {
-            const attempts = (unlock.notificationAttempts ?? 0) + 1;
-            this.logger.error(
-              `Failed to notify student for unlock ${unlock.id} (attempt ${attempts}/${MAX_NOTIFICATION_ATTEMPTS}): ${err.message}`,
-            );
+          for (const unlock of pendingUnlocks) {
+            totalProcessed++;
 
-            try {
+            // Skip immediate unlocks from non-drip courses: their unlockAt equals
+            // the enrollment date, so they were available from the start (#266).
+            if (unlock.unlockAt <= unlock.enrollment.enrolledAt) {
               await this.prisma.enrollmentLessonUnlock.update({
                 where: { id: unlock.id },
-                data: {
-                  notificationAttempts: attempts,
-                  lastNotificationAttemptAt: now,
-                },
+                data: { notifiedAt: now, notificationAttempts: 0 },
               });
-            } catch (updateErr: any) {
-              this.logger.error(
-                `Failed to record notification attempt for unlock ${unlock.id}: ${updateErr.message}`,
-              );
+              continue;
             }
 
-            if (attempts >= MAX_NOTIFICATION_ATTEMPTS) {
-              this.logger.warn(
-                `Skipping unlock ${unlock.id} after ${attempts} failed notification attempts`,
+            try {
+              await this.notifications.notifyUser(
+                unlock.enrollment.studentId,
+                NotificationType.LESSON_UNLOCKED,
+                'New Lesson Unlocked! 🔓',
+                `Lesson "${unlock.lesson.title}" in "${unlock.enrollment.course.title}" is now available to learn.`,
+                { lessonId: unlock.lessonId, courseTitle: unlock.enrollment.course.title },
               );
+
+              await this.prisma.enrollmentLessonUnlock.update({
+                where: { id: unlock.id },
+                data: { notifiedAt: now, notificationAttempts: 0 },
+              });
+            } catch (err: any) {
+              const attempts = (unlock.notificationAttempts ?? 0) + 1;
+              this.logger.error(
+                `Failed to notify student for unlock ${unlock.id} (attempt ${attempts}/${MAX_NOTIFICATION_ATTEMPTS}): ${err.message}`,
+              );
+
+              try {
+                await this.prisma.enrollmentLessonUnlock.update({
+                  where: { id: unlock.id },
+                  data: {
+                    notificationAttempts: attempts,
+                    lastNotificationAttemptAt: now,
+                  },
+                });
+              } catch (updateErr: any) {
+                this.logger.error(
+                  `Failed to record notification attempt for unlock ${unlock.id}: ${updateErr.message}`,
+                );
+              }
+
+              if (attempts >= MAX_NOTIFICATION_ATTEMPTS) {
+                this.logger.warn(
+                  `Skipping unlock ${unlock.id} after ${attempts} failed notification attempts`,
+                );
+              }
             }
           }
+
+          if (pendingUnlocks.length < NOTIFICATION_BATCH_SIZE) break;
         }
 
-        if (pendingUnlocks.length < NOTIFICATION_BATCH_SIZE) break;
+          return { processed: totalProcessed };
+        });
+      };
+
+      if (this.cronMonitor) {
+        return this.cronMonitor.run('drip-notifications', doNotify);
       }
-
-        return { processed: totalProcessed };
+      return doNotify();
       });
-    };
-
-    if (this.cronMonitor) {
-      return this.cronMonitor.run('drip-notifications', doNotify);
-    }
-    return doNotify();
   }
 
   private async assertCourseOwnership(courseId: string, instructorIdOrAddress: string) {

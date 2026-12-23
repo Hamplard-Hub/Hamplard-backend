@@ -23,9 +23,10 @@ const DEFAULT_CHANNEL_STATE: ChannelState = { email: true, push: true, inApp: tr
 const NOTIFICATION_BATCH_SIZE = 500;
 const ADMIN_BATCH_SIZE = 100;
 const DIGEST_NOTIFICATION_BATCH_SIZE = 500;
+import { ShutdownAwareCron } from '../../common/shutdown/shutdown-aware-cron';
 
 @Injectable()
-export class NotificationsService {
+export class NotificationsService extends ShutdownAwareCron {
   private readonly logger = new Logger(NotificationsService.name);
   private transporter: nodemailer.Transporter;
 
@@ -43,6 +44,7 @@ export class NotificationsService {
       this.logger.warn(`Invalid SMTP_PORT "${rawPort}", falling back to 587`);
     }
 
+    super();
     this.transporter = nodemailer.createTransport({
       host: this.config.get('SMTP_HOST'),
       port,
@@ -486,103 +488,105 @@ export class NotificationsService {
 
   @Cron('0 0 8 * * *')
   async sendDailyDigest() {
-    const doDigest = async () => {
-      return this.lockService.withLock('daily-digest', 1 * 60 * 60 * 1000, async () => {
-        let cursor: string | undefined;
+    await this.runCron('sendDailyDigest', async () => {
+      const doDigest = async () => {
+        return this.lockService.withLock('daily-digest', 1 * 60 * 60 * 1000, async () => {
+          let cursor: string | undefined;
 
-        while (true) {
-          const batch = await this.prisma.notificationDigestPreference.findMany({
-            where: { emailEnabled: true },
-            include: { user: { select: { name: true, email: true } } },
-            orderBy: { id: 'asc' },
-            take: NotificationsService.DIGEST_BATCH_SIZE,
-            ...(cursor ? { skip: 1, cursor: { id: cursor } } : {}),
-          });
+          while (true) {
+            const batch = await this.prisma.notificationDigestPreference.findMany({
+              where: { emailEnabled: true },
+              include: { user: { select: { name: true, email: true } } },
+              orderBy: { id: 'asc' },
+              take: NotificationsService.DIGEST_BATCH_SIZE,
+              ...(cursor ? { skip: 1, cursor: { id: cursor } } : {}),
+            });
 
-          if (!batch.length) {
+            if (!batch.length) {
+              break;
+            }
+            cursor = batch[batch.length - 1].id;
+
+          for (const entry of batch) {
+            const since = entry.lastDigestAt ?? new Date(Date.now() - 24 * 60 * 60 * 1000);
+
+            // Types the user has disabled for email must not appear in the digest.
+            const emailDisabledPrefs = await this.prisma.notificationPreference.findMany({
+              where: { userId: entry.userId, email: false },
+              select: { type: true },
+              take: Object.values(NotificationType).length,
+            });
+            const emailDisabledTypes = emailDisabledPrefs.map((pref) => pref.type);
+
+            const unreadNotifications = await this.prisma.notification.findMany({
+              where: {
+                userId: entry.userId,
+                read: false,
+                emailSent: false,
+                createdAt: { gte: since },
+                ...(emailDisabledTypes.length ? { type: { notIn: emailDisabledTypes } } : {}),
+              },
+              orderBy: { createdAt: 'desc' },
+              take: DIGEST_NOTIFICATION_BATCH_SIZE + 1,
+            });
+
+            if (!unreadNotifications.length) {
+              continue;
+            }
+
+            const hasMoreNotifications =
+              unreadNotifications.length > DIGEST_NOTIFICATION_BATCH_SIZE;
+            const notificationsToSend = unreadNotifications.slice(
+              0,
+              DIGEST_NOTIFICATION_BATCH_SIZE,
+            );
+            const html = this.renderDigestTemplate(
+              entry.user.name ?? entry.user.email ?? 'there',
+              notificationsToSend,
+            );
+            const recipient = entry.user.email;
+            if (!recipient) {
+              this.logger.warn(`Skipping digest for ${entry.userId}: no email address`);
+              continue;
+            }
+
+            try {
+              await this.transporter.sendMail({
+                from: this.config.get('EMAIL_FROM', 'noreply@hamplard.com'),
+                to: recipient,
+                subject: 'Your daily Hamplard digest',
+                text: `You have ${notificationsToSend.length} unread updates.`,
+                html,
+                ...this.buildListUnsubscribeHeaders(entry.userId, 'DIGEST', recipient),
+              });
+              await this.prisma.notification.updateMany({
+                where: { id: { in: notificationsToSend.map((n) => n.id) } },
+                data: { emailSent: true },
+              });
+              if (!hasMoreNotifications) {
+                await this.prisma.notificationDigestPreference.update({
+                  where: { id: entry.id },
+                  data: { lastDigestAt: new Date() },
+                });
+              }
+              this.logger.log(`Digest email sent for user ${entry.userId}`);
+            } catch {
+              this.logger.error(`Digest email failed for user ${entry.userId}`);
+            }
+          }
+
+          if (batch.length < NotificationsService.DIGEST_BATCH_SIZE) {
             break;
           }
-          cursor = batch[batch.length - 1].id;
-
-        for (const entry of batch) {
-          const since = entry.lastDigestAt ?? new Date(Date.now() - 24 * 60 * 60 * 1000);
-
-          // Types the user has disabled for email must not appear in the digest.
-          const emailDisabledPrefs = await this.prisma.notificationPreference.findMany({
-            where: { userId: entry.userId, email: false },
-            select: { type: true },
-            take: Object.values(NotificationType).length,
-          });
-          const emailDisabledTypes = emailDisabledPrefs.map((pref) => pref.type);
-
-          const unreadNotifications = await this.prisma.notification.findMany({
-            where: {
-              userId: entry.userId,
-              read: false,
-              emailSent: false,
-              createdAt: { gte: since },
-              ...(emailDisabledTypes.length ? { type: { notIn: emailDisabledTypes } } : {}),
-            },
-            orderBy: { createdAt: 'desc' },
-            take: DIGEST_NOTIFICATION_BATCH_SIZE + 1,
-          });
-
-          if (!unreadNotifications.length) {
-            continue;
           }
+        });
+      };
 
-          const hasMoreNotifications =
-            unreadNotifications.length > DIGEST_NOTIFICATION_BATCH_SIZE;
-          const notificationsToSend = unreadNotifications.slice(
-            0,
-            DIGEST_NOTIFICATION_BATCH_SIZE,
-          );
-          const html = this.renderDigestTemplate(
-            entry.user.name ?? entry.user.email ?? 'there',
-            notificationsToSend,
-          );
-          const recipient = entry.user.email;
-          if (!recipient) {
-            this.logger.warn(`Skipping digest for ${entry.userId}: no email address`);
-            continue;
-          }
-
-          try {
-            await this.transporter.sendMail({
-              from: this.config.get('EMAIL_FROM', 'noreply@hamplard.com'),
-              to: recipient,
-              subject: 'Your daily Hamplard digest',
-              text: `You have ${notificationsToSend.length} unread updates.`,
-              html,
-              ...this.buildListUnsubscribeHeaders(entry.userId, 'DIGEST', recipient),
-            });
-            await this.prisma.notification.updateMany({
-              where: { id: { in: notificationsToSend.map((n) => n.id) } },
-              data: { emailSent: true },
-            });
-            if (!hasMoreNotifications) {
-              await this.prisma.notificationDigestPreference.update({
-                where: { id: entry.id },
-                data: { lastDigestAt: new Date() },
-              });
-            }
-            this.logger.log(`Digest email sent for user ${entry.userId}`);
-          } catch {
-            this.logger.error(`Digest email failed for user ${entry.userId}`);
-          }
-        }
-
-        if (batch.length < NotificationsService.DIGEST_BATCH_SIZE) {
-          break;
-        }
-        }
+      if (this.cronMonitor) {
+        return this.cronMonitor.run('notification-daily-digest', doDigest);
+      }
+      return doDigest();
       });
-    };
-
-    if (this.cronMonitor) {
-      return this.cronMonitor.run('notification-daily-digest', doDigest);
-    }
-    return doDigest();
   }
 
   /** Emails a generated invoice PDF to the student. */

@@ -12,6 +12,13 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
   }
 
   async onModuleDestroy() {
-    await this.$disconnect();
+    this.logger.log('Disconnecting from database');
+    try {
+      await this.$disconnect();
+      this.logger.log('Database connection closed');
+    } catch (error) {
+      this.logger.error('Failed to disconnect from database', error);
+      throw error;
+    }
   }
 }

@@ -1,3 +1,4 @@
+import { ShutdownAwareCron } from '../../common/shutdown/shutdown-aware-cron';
 import {
   Injectable,
   NotFoundException,
@@ -43,7 +44,7 @@ type QuizSessionRow = {
 };
 
 @Injectable()
-export class QuizSessionsService {
+export class QuizSessionsService extends ShutdownAwareCron {
   private readonly logger = new Logger(QuizSessionsService.name);
 
   constructor(
@@ -51,7 +52,9 @@ export class QuizSessionsService {
     private readonly quizAttemptsService: QuizAttemptsService,
     private readonly lockService: DistributedLockService,
     @Optional() private readonly cronMonitor?: CronMonitorService,
-  ) {}
+  ) {
+    super();
+  }
 
   /**
    * Starts a timed quiz session for a student (persisted so any instance
@@ -208,30 +211,32 @@ export class QuizSessionsService {
    */
   @Cron(CronExpression.EVERY_MINUTE)
   async handleAutoSubmitOnTimeout(): Promise<void> {
-    const doSubmit = async () => {
-      return this.lockService.withLock('quiz-auto-submit', 1 * 60 * 1000, async () => {
-        const expired = (await this.prisma.quizSession.findMany({
-          where: {
-            status: QuizSessionStatus.IN_PROGRESS,
-            expiresAt: { lte: new Date() },
-          },
-          take: 100,
-        })) as unknown as QuizSessionRow[];
+    await this.runCron('handleAutoSubmitOnTimeout', async () => {
+      const doSubmit = async () => {
+        return this.lockService.withLock('quiz-auto-submit', 1 * 60 * 1000, async () => {
+          const expired = (await this.prisma.quizSession.findMany({
+            where: {
+              status: QuizSessionStatus.IN_PROGRESS,
+              expiresAt: { lte: new Date() },
+            },
+            take: 100,
+          })) as unknown as QuizSessionRow[];
 
-        for (const session of expired) {
-          try {
-            await this.autoSubmitSession(session.id, session.userId);
-          } catch (error) {
-            this.logger.error(`Failed to auto-submit expired session ${session.id}`, error as Error);
+          for (const session of expired) {
+            try {
+              await this.autoSubmitSession(session.id, session.userId);
+            } catch (error) {
+              this.logger.error(`Failed to auto-submit expired session ${session.id}`, error as Error);
+            }
           }
-        }
-      });
-    };
+        });
+      };
 
-    if (this.cronMonitor) {
-      return this.cronMonitor.run('quiz-auto-submit', doSubmit);
-    }
-    return doSubmit();
+      if (this.cronMonitor) {
+        return this.cronMonitor.run('quiz-auto-submit', doSubmit);
+      }
+      return doSubmit();
+      });
   }
 
   private async loadOwnedSession(

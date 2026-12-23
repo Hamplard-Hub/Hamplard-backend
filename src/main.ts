@@ -23,6 +23,7 @@ async function bootstrap() {
     bufferLogs: true,
   });
   app.useLogger(app.get(PinoLogger));
+  app.enableShutdownHooks();
 
   const config = app.get(ConfigService);
   const port       = config.get<number>('PORT', 3000);
