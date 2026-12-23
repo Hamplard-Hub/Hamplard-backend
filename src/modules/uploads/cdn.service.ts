@@ -79,10 +79,16 @@ export class CdnService {
     this.originBaseUrl = this.stripTrailingSlash(
       this.config.get<string>('CDN_ORIGIN_BASE_URL', defaultOrigin),
     );
-    this.signingSecret = this.config.get<string>(
-      'CDN_SIGNING_SECRET',
-      'hamplard-cdn-dev-secret',
-    );
+    const cdnSigningSecret = this.config.get<string>('CDN_SIGNING_SECRET');
+    if (!cdnSigningSecret) {
+      if (process.env.NODE_ENV === 'production') {
+        throw new Error('CDN_SIGNING_SECRET must be set in production');
+      }
+      // Development-only fallback; never reaches production (guarded above).
+      this.signingSecret = 'dev-only-cdn-signing-secret'; // nosec: dev fallback
+    } else {
+      this.signingSecret = cdnSigningSecret;
+    }
     this.defaultSignedTtl = this.config.get<number>(
       'CDN_SIGNED_URL_TTL_SECONDS',
       3600,
@@ -295,13 +301,14 @@ export class CdnService {
     try {
       const purgeUrl = this.config.get<string>('CDN_PURGE_URL');
       if (purgeUrl) {
+        const purgeBearerToken = this.config.get<string>('CDN_PURGE_TOKEN');
         await axios.post(
           purgeUrl,
           { paths: normalized },
           {
             timeout: 5000,
             headers: {
-              Authorization: `Bearer ${this.config.get<string>('CDN_PURGE_TOKEN', '')}`,
+              ...(purgeBearerToken ? { Authorization: `Bearer ${purgeBearerToken}` } : {}),
             },
           },
         );

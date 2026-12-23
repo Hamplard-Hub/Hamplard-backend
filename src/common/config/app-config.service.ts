@@ -65,7 +65,7 @@ export class AppConfigService {
   }
 
   get jwtSecret(): string {
-    return this.config.get('JWT_SECRET') ?? '';
+    return this.config.getOrThrow<string>('JWT_SECRET');
   }
 
   get jwtExpiresIn(): string {
@@ -73,7 +73,7 @@ export class AppConfigService {
   }
 
   get jwtRefreshSecret(): string {
-    return this.config.get('JWT_REFRESH_SECRET') ?? '';
+    return this.config.getOrThrow<string>('JWT_REFRESH_SECRET');
   }
 
   get jwtRefreshExpiresIn(): string {

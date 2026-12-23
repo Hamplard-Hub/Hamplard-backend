@@ -114,7 +114,7 @@ export class SearchService implements OnModuleInit, OnModuleDestroy {
       'MEILISEARCH_HOST',
       'http://localhost:7700',
     );
-    const apiKey = this.config.get<string>('MEILISEARCH_API_KEY', '');
+    const apiKey = this.config.get<string>('MEILISEARCH_API_KEY') ?? '';
 
     this.client = new MeiliSearch({ host, apiKey });
     this.profanityFilter = new Filter();

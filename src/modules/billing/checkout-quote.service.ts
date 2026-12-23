@@ -72,10 +72,18 @@ export class CheckoutQuoteService {
     private readonly coupons: CouponsService,
     private readonly referrals: ReferralsService,
   ) {
-    this.secret =
+    const quoteSecret =
       this.config.get<string>('CHECKOUT_QUOTE_SECRET')
-      || this.config.get<string>('JWT_SECRET')
-      || 'hamplard-checkout-quote-dev-secret';
+      || this.config.get<string>('JWT_SECRET');
+    if (!quoteSecret) {
+      if (process.env.NODE_ENV === 'production') {
+        throw new Error('CHECKOUT_QUOTE_SECRET (or JWT_SECRET) must be set in production');
+      }
+      // Development-only fallback; never reaches production (guarded above).
+      this.secret = 'dev-only-checkout-quote-secret'; // nosec: dev fallback
+    } else {
+      this.secret = quoteSecret;
+    }
     this.ttlSeconds = Number(
       this.config.get('CHECKOUT_QUOTE_TTL_SECONDS', DEFAULT_QUOTE_TTL_SECONDS),
     );
