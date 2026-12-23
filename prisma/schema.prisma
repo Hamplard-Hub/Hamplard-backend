@@ -566,6 +566,7 @@ model Announcement {
   createdBy User   @relation("AnnouncementsCreated", fields: [createdById], references: [id], onDelete: Cascade)
 
   @@index([courseId])
+  @@index([createdById])
   @@index([createdAt])
   @@map("announcements")
 }
@@ -996,6 +997,7 @@ model CertificateTemplate {
 
   @@index([category])
   @@index([category, isActive])
+  @@index([createdById])
   @@map("certificate_templates")
 }
 
@@ -1488,6 +1490,7 @@ model Question {
   answers Answer[]
 
   @@index([lessonId])
+  @@index([authorId])
   @@map("questions")
 }
 
@@ -1507,6 +1510,7 @@ model Answer {
   author   User     @relation("AnswersGiven", fields: [authorId], references: [id], onDelete: Cascade)
 
   @@index([questionId])
+  @@index([authorId])
   @@map("answers")
 }
 
@@ -1661,6 +1665,7 @@ model Invoice {
 
   // "My invoices": `WHERE studentId = ? ORDER BY issuedAt DESC`.
   @@index([studentId, issuedAt])
+  @@index([courseId])
   @@map("invoices")
 }
 
@@ -1908,6 +1913,7 @@ model AnalyticsEvent {
   @@index([userId])
   @@index([occurredAt])
   @@index([eventType, occurredAt])
+  @@index([sessionId, occurredAt])
   @@map("analytics_events")
 }
 

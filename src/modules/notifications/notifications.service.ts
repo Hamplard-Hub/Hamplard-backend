@@ -18,6 +18,9 @@ import {
 type ChannelState = { email: boolean; push: boolean; inApp: boolean };
 
 const DEFAULT_CHANNEL_STATE: ChannelState = { email: true, push: true, inApp: true };
+const NOTIFICATION_BATCH_SIZE = 500;
+const ADMIN_BATCH_SIZE = 100;
+const DIGEST_NOTIFICATION_BATCH_SIZE = 500;
 
 @Injectable()
 export class NotificationsService {
@@ -121,23 +124,53 @@ export class NotificationsService {
     data?: Record<string, any>,
   ) {
     try {
-      const admins = await this.prisma.user.findMany({
-        where: { role: UserRole.ADMIN, isBanned: false, deletedAt: null, deactivatedAt: null },
-        select: { id: true },
-      });
-      if (!admins.length) return [];
+      const results: Awaited<ReturnType<NotificationsService['notifyUser']>>[] = [];
+      let cursor: string | undefined;
 
-      const adminIds = admins.map((admin) => admin.id);
-      const optedOut = await this.prisma.notificationPreference.findMany({
-        where: { userId: { in: adminIds }, type, email: false, push: false, inApp: false },
-        select: { userId: true },
-      });
-      const optedOutIds = new Set(optedOut.map((pref) => pref.userId));
-      const recipients = adminIds.filter((id) => !optedOutIds.has(id));
+      while (true) {
+        const admins = await this.prisma.user.findMany({
+          where: {
+            role: UserRole.ADMIN,
+            isBanned: false,
+            deletedAt: null,
+            deactivatedAt: null,
+          },
+          orderBy: { id: 'asc' },
+          ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+          take: ADMIN_BATCH_SIZE,
+          select: { id: true },
+        });
+        if (admins.length === 0) {
+          break;
+        }
 
-      const results = await Promise.all(
-        recipients.map((adminId) => this.notifyUser(adminId, type, title, message, data)),
-      );
+        const adminIds = admins.map((admin) => admin.id);
+        const optedOut = await this.prisma.notificationPreference.findMany({
+          where: {
+            userId: { in: adminIds },
+            type,
+            email: false,
+            push: false,
+            inApp: false,
+          },
+          select: { userId: true },
+          take: adminIds.length,
+        });
+        const optedOutIds = new Set(optedOut.map((pref) => pref.userId));
+        const recipients = adminIds.filter((id) => !optedOutIds.has(id));
+
+        results.push(
+          ...(await Promise.all(
+            recipients.map((adminId) => this.notifyUser(adminId, type, title, message, data)),
+          )),
+        );
+
+        cursor = admins[admins.length - 1].id;
+        if (admins.length < ADMIN_BATCH_SIZE) {
+          break;
+        }
+      }
+
       return results.filter(Boolean);
     } catch (error) {
       this.logger.error(`Failed to notify admins (${type})`, error.message);
@@ -280,11 +313,27 @@ export class NotificationsService {
   }
 
   async listActiveTokens(userId: string) {
-    const tokens = await this.prisma.notificationDeviceToken.findMany({
-      where: { userId, isActive: true },
-      select: { token: true, platform: true },
-    });
+    const tokens: { token: string; platform: string | null }[] = [];
+    let cursor: string | undefined;
 
+    while (true) {
+      const batch = await this.prisma.notificationDeviceToken.findMany({
+        where: { userId, isActive: true },
+        orderBy: { id: 'asc' },
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+        take: NOTIFICATION_BATCH_SIZE,
+        select: { id: true, token: true, platform: true },
+      });
+      if (batch.length === 0) {
+        break;
+      }
+
+      tokens.push(...batch.map(({ token, platform }) => ({ token, platform })));
+      cursor = batch[batch.length - 1].id;
+      if (batch.length < NOTIFICATION_BATCH_SIZE) {
+        break;
+      }
+    }
     return tokens;
   }
 
@@ -295,6 +344,8 @@ export class NotificationsService {
   async getPreferences(userId: string) {
     const prefs = await this.prisma.notificationPreference.findMany({
       where: { userId },
+      take: Object.values(NotificationType).length,
+      select: { type: true, email: true, push: true, inApp: true },
     });
     const stored = new Map(prefs.map((pref) => [pref.type, pref]));
 
@@ -416,7 +467,7 @@ export class NotificationsService {
         while (true) {
           const batch = await this.prisma.notificationDigestPreference.findMany({
             where: { emailEnabled: true },
-            include: { user: true },
+            include: { user: { select: { name: true, email: true } } },
             orderBy: { id: 'asc' },
             take: NotificationsService.DIGEST_BATCH_SIZE,
             ...(cursor ? { skip: 1, cursor: { id: cursor } } : {}),
@@ -434,6 +485,7 @@ export class NotificationsService {
           const emailDisabledPrefs = await this.prisma.notificationPreference.findMany({
             where: { userId: entry.userId, email: false },
             select: { type: true },
+            take: Object.values(NotificationType).length,
           });
           const emailDisabledTypes = emailDisabledPrefs.map((pref) => pref.type);
 
@@ -446,13 +498,23 @@ export class NotificationsService {
               ...(emailDisabledTypes.length ? { type: { notIn: emailDisabledTypes } } : {}),
             },
             orderBy: { createdAt: 'desc' },
+            take: DIGEST_NOTIFICATION_BATCH_SIZE + 1,
           });
 
           if (!unreadNotifications.length) {
             continue;
           }
 
-          const html = this.renderDigestTemplate(entry.user.name ?? entry.user.email ?? 'there', unreadNotifications);
+          const hasMoreNotifications =
+            unreadNotifications.length > DIGEST_NOTIFICATION_BATCH_SIZE;
+          const notificationsToSend = unreadNotifications.slice(
+            0,
+            DIGEST_NOTIFICATION_BATCH_SIZE,
+          );
+          const html = this.renderDigestTemplate(
+            entry.user.name ?? entry.user.email ?? 'there',
+            notificationsToSend,
+          );
           const recipient = entry.user.email;
           if (!recipient) {
             this.logger.warn(`Skipping digest for ${entry.userId}: no email address`);
@@ -464,18 +526,20 @@ export class NotificationsService {
               from: this.config.get('EMAIL_FROM', 'noreply@hamplard.com'),
               to: recipient,
               subject: 'Your daily Hamplard digest',
-              text: `You have ${unreadNotifications.length} unread updates.`,
+              text: `You have ${notificationsToSend.length} unread updates.`,
               html,
               ...this.buildListUnsubscribeHeaders(entry.userId, 'DIGEST', recipient),
             });
             await this.prisma.notification.updateMany({
-              where: { id: { in: unreadNotifications.map((n) => n.id) } },
+              where: { id: { in: notificationsToSend.map((n) => n.id) } },
               data: { emailSent: true },
             });
-            await this.prisma.notificationDigestPreference.update({
-              where: { id: entry.id },
-              data: { lastDigestAt: new Date() },
-            });
+            if (!hasMoreNotifications) {
+              await this.prisma.notificationDigestPreference.update({
+                where: { id: entry.id },
+                data: { lastDigestAt: new Date() },
+              });
+            }
             this.logger.log(`Digest email sent for user ${entry.userId}`);
           } catch {
             this.logger.error(`Digest email failed for user ${entry.userId}`);
@@ -678,6 +742,7 @@ export class NotificationsService {
     const disabled = await this.prisma.notificationPreference.findMany({
       where: { userId, inApp: false },
       select: { type: true },
+      take: Object.values(NotificationType).length,
     });
     return disabled.map((pref) => pref.type);
   }
