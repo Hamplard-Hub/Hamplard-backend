@@ -397,6 +397,73 @@ export class PayoutsService {
     return payout;
   }
 
+  /**
+   * Issue #495 — Export earnings as CSV for accounting purposes.
+   * Returns CSV with per-enrollment data: date, course, gross, platform fee, net.
+   */
+  async exportEarningsCSV(instructorId: string, from?: Date, to?: Date): Promise<string> {
+    const instructor = await this.prisma.user.findUnique({
+      where: { id: instructorId },
+      select: { id: true, name: true },
+    });
+    if (!instructor) throw new NotFoundException('Instructor not found');
+
+    // Fetch all enrollments for courses owned by this instructor
+    const enrollments = await this.prisma.enrollment.findMany({
+      where: {
+        course: { instructor: { id: instructorId } },
+        ...(from || to
+          ? {
+              enrolledAt: {
+                ...(from ? { gte: from } : {}),
+                ...(to ? { lte: to } : {}),
+              },
+            }
+          : {}),
+      },
+      select: {
+        enrolledAt: true,
+        course: { select: { title: true } },
+        amountPaid: true,
+        platformFeePercent: true,
+        platformFeeAmount: true,
+        discountAmount: true,
+      },
+      orderBy: { enrolledAt: 'asc' },
+    });
+
+    // Build CSV with header
+    const lines: string[] = [
+      'Date,Course,Gross Revenue,Platform Fee,Discount,Net Earnings',
+    ];
+
+    for (const enrollment of enrollments) {
+      const date = enrollment.enrolledAt.toISOString().split('T')[0];
+      const courseTitle = this.escapeCsvField(enrollment.course.title);
+      const gross = Number(enrollment.amountPaid).toFixed(2);
+      const platformFee = enrollment.platformFeeAmount
+        ? Number(enrollment.platformFeeAmount).toFixed(2)
+        : (Number(enrollment.amountPaid) * (enrollment.platformFeePercent / 100)).toFixed(2);
+      const discount = Number(enrollment.discountAmount).toFixed(2);
+      const net = (Number(enrollment.amountPaid) - Number(platformFee) - Number(enrollment.taxAmount ?? 0)).toFixed(2);
+
+      lines.push(
+        `${date},${courseTitle},${gross},${platformFee},${discount},${net}`,
+      );
+    }
+
+    return lines.join('\n');
+  }
+
+  /** Escape CSV field values to handle commas, quotes, and newlines */
+  private escapeCsvField(field: string): string {
+    if (!field) return '""';
+    if (field.includes(',') || field.includes('"') || field.includes('\n')) {
+      return `"${field.replace(/"/g, '""')}"`;
+    }
+    return field;
+  }
+
   private static readonly ALLOWED_TRANSITIONS: Record<PayoutStatus, PayoutStatus[]> = {
     [PayoutStatus.PENDING]: [PayoutStatus.PROCESSING],
     [PayoutStatus.PROCESSING]: [PayoutStatus.COMPLETED, PayoutStatus.FAILED],

@@ -407,4 +407,85 @@ export class UsersService {
 
     await this.cache.del(`jwt:user:${userId}`);
   }
+
+  /**
+   * Issue #492 — Follow an instructor to receive notifications of new course approvals
+   */
+  async followInstructor(studentId: string, instructorAddress: string) {
+    // Verify instructor exists
+    const instructor = await this.prisma.user.findUnique({
+      where: { stellarAddress: instructorAddress },
+      select: { id: true, role: true },
+    });
+    if (!instructor) {
+      throw new NotFoundException('Instructor not found');
+    }
+
+    if (instructor.role !== 'INSTRUCTOR') {
+      throw new BadRequestException('User is not an instructor');
+    }
+
+    // Check if already following
+    const existing = await this.prisma.follower.findUnique({
+      where: {
+        followerId_instructorId: {
+          followerId: studentId,
+          instructorId: instructor.id,
+        },
+      },
+    });
+
+    if (existing) {
+      throw new ConflictException('Already following this instructor');
+    }
+
+    // Create follower relationship
+    await this.prisma.follower.create({
+      data: {
+        followerId: studentId,
+        instructorId: instructor.id,
+      },
+    });
+
+    return { message: 'Successfully followed instructor' };
+  }
+
+  /**
+   * Issue #492 — Unfollow an instructor
+   */
+  async unfollowInstructor(studentId: string, instructorAddress: string) {
+    // Verify instructor exists
+    const instructor = await this.prisma.user.findUnique({
+      where: { stellarAddress: instructorAddress },
+      select: { id: true },
+    });
+    if (!instructor) {
+      throw new NotFoundException('Instructor not found');
+    }
+
+    // Find and delete follower relationship
+    const existing = await this.prisma.follower.findUnique({
+      where: {
+        followerId_instructorId: {
+          followerId: studentId,
+          instructorId: instructor.id,
+        },
+      },
+    });
+
+    if (!existing) {
+      throw new NotFoundException('Not following this instructor');
+    }
+
+    await this.prisma.follower.delete({
+      where: {
+        followerId_instructorId: {
+          followerId: studentId,
+          instructorId: instructor.id,
+        },
+      },
+    });
+
+    return { message: 'Successfully unfollowed instructor' };
+  }
 }

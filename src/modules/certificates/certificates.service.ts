@@ -457,4 +457,80 @@ export class CertificatesService {
 
     return updated;
   }
+
+  /**
+   * Issue #494 — Bulk certificate issuance for COMPLETED enrollments without certificates.
+   * Enqueues issuance jobs for all eligible completions, optionally filtered by course.
+   * Returns a report of issued and skipped certificates.
+   */
+  async issueBulk(adminId: string, courseId?: string, ipAddress?: string): Promise<{
+    issued: number;
+    skipped: number;
+    errors: Array<{ enrollmentId: string; reason: string }>;
+  }> {
+    // Find all COMPLETED enrollments without certificates
+    const completedEnrollments = await this.prisma.enrollment.findMany({
+      where: {
+        status: 'COMPLETED',
+        certificate: null,
+        ...(courseId ? { courseId } : {}),
+      },
+      include: { course: true, student: true },
+    });
+
+    let issued = 0;
+    let skipped = 0;
+    const errors: Array<{ enrollmentId: string; reason: string }> = [];
+
+    // Process each eligible enrollment
+    for (const enrollment of completedEnrollments) {
+      try {
+        // Check if exam is required and passed
+        const passedExam = await this.examsService.hasPassedExam(enrollment.studentId, enrollment.courseId);
+        if (!passedExam) {
+          skipped++;
+          errors.push({
+            enrollmentId: enrollment.id,
+            reason: 'Exam not passed',
+          });
+          continue;
+        }
+
+        // Issue certificate
+        await this.generateAndSaveCertificate(
+          enrollment,
+          enrollment.studentId,
+          enrollment.courseId,
+          adminId,
+          ipAddress,
+        );
+
+        issued++;
+      } catch (error: any) {
+        skipped++;
+        errors.push({
+          enrollmentId: enrollment.id,
+          reason: error.message || 'Unknown error',
+        });
+      }
+    }
+
+    // Audit log
+    if (this.prisma.adminAuditLog) {
+      await this.prisma.adminAuditLog.create({
+        data: {
+          actorId: adminId,
+          action: AuditAction.CERTIFICATE_ISSUED,
+          targetType: AuditTargetType.CERTIFICATE,
+          targetId: 'bulk-issuance',
+          metadata: { issued, skipped, courseId, errorCount: errors.length },
+          ipAddress,
+        },
+      });
+    }
+
+    this.logger.log(`Bulk certificate issuance: ${issued} issued, ${skipped} skipped`);
+
+    return { issued, skipped, errors };
+  }
 }

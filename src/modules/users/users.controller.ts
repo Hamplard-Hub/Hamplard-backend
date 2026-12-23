@@ -45,6 +45,24 @@ export class UsersController {
     return this.usersService.getPublicProfile(address);
   }
 
+  @Post(':instructorAddress/follow')
+  @ApiOperation({ summary: 'Follow an instructor to get notifications of new courses' })
+  follow(
+    @CurrentUser('id') studentId: string,
+    @Param('instructorAddress') instructorAddress: string,
+  ) {
+    return this.usersService.followInstructor(studentId, instructorAddress);
+  }
+
+  @Post(':instructorAddress/unfollow')
+  @ApiOperation({ summary: 'Unfollow an instructor' })
+  unfollow(
+    @CurrentUser('id') studentId: string,
+    @Param('instructorAddress') instructorAddress: string,
+  ) {
+    return this.usersService.unfollowInstructor(studentId, instructorAddress);
+  }
+
   @Get('me/instructor-stats')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()

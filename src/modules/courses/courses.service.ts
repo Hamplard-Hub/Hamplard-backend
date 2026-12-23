@@ -208,6 +208,26 @@ export class CoursesService {
       );
     }
 
+    // Issue #492 — Notify followers of the instructor about the new course
+    if (instructor) {
+      const followers = await this.prisma.follower.findMany({
+        where: { instructorId: instructor.id },
+        select: { followerId: true },
+      });
+
+      await Promise.all(
+        followers.map(({ followerId }) =>
+          this.notifications.notifyUser(
+            followerId,
+            NotificationType.COURSE_APPROVED,
+            'New course from an instructor you follow',
+            `"${course.title}" is now available. Check it out!`,
+            { courseId, instructorId: instructor.id, instructorName: instructor.name },
+          ),
+        ),
+      );
+    }
+
     // Audit log
     await this.prisma.adminAuditLog.create({
       data: {

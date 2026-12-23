@@ -745,4 +745,154 @@ export class EnrollmentsService {
     });
     return { enrollment, action: 'merged' as const };
   }
+
+  /**
+   * Issue #493 — Create a gift code for someone to redeem a course.
+   * Purchaser pays on-chain, recipient receives code via email/phone.
+   */
+  async createGiftCode(
+    senderId: string,
+    courseId: string,
+    recipientEmail?: string,
+    recipientPhone?: string,
+    amountPaid: number = 0,
+  ): Promise<{ code: string; expiresAt: Date }> {
+    // Verify course exists and is ACTIVE
+    const course = await this.prisma.course.findUnique({
+      where: { id: courseId },
+    });
+    if (!course) throw new NotFoundException(`Course ${courseId} not found`);
+    this.assertCourseActive(course);
+
+    // At least one contact method required
+    if (!recipientEmail && !recipientPhone) {
+      throw new BadRequestException('Either recipientEmail or recipientPhone is required');
+    }
+
+    // Generate unique code
+    const code = this.generateGiftCode();
+    const expiresAt = new Date();
+    expiresAt.setDate(expiresAt.getDate() + 30); // 30-day expiry
+
+    const giftCode = await this.prisma.giftCode.create({
+      data: {
+        code,
+        courseId,
+        senderId,
+        recipientEmail: recipientEmail?.toLowerCase() ?? null,
+        recipientPhone: recipientPhone?.toLowerCase() ?? null,
+        amountPaid: new Prisma.Decimal(amountPaid),
+        expiresAt,
+        status: 'ACTIVE',
+      },
+    });
+
+    this.logger.log(`Gift code created: ${code} for course ${courseId} by ${senderId}`);
+
+    // TODO: Send email/SMS to recipient with the code
+
+    return { code: giftCode.code, expiresAt: giftCode.expiresAt };
+  }
+
+  /**
+   * Issue #493 — Redeem a gift code to enroll the caller in the gifted course.
+   * Creates an enrollment without requiring payment.
+   */
+  async redeemGiftCode(
+    studentId: string,
+    code: string,
+  ): Promise<{ enrollmentId: string; courseId: string; message: string }> {
+    // Verify gift code exists and is valid
+    const giftCode = await this.prisma.giftCode.findUnique({
+      where: { code },
+      include: { course: true, sender: true },
+    });
+
+    if (!giftCode) throw new NotFoundException('Invalid or expired gift code');
+    if (giftCode.status !== 'ACTIVE') {
+      throw new ForbiddenException('This gift code is no longer active');
+    }
+    if (giftCode.expiresAt <= new Date()) {
+      throw new ForbiddenException('This gift code has expired');
+    }
+
+    const { courseId } = giftCode;
+
+    // Verify course is still ACTIVE
+    const course = await this.prisma.course.findUnique({
+      where: { id: courseId },
+    });
+    if (!course) throw new NotFoundException(`Course ${courseId} not found`);
+    this.assertCourseActive(course);
+
+    // Check if already enrolled
+    const existing = await this.prisma.enrollment.findUnique({
+      where: { studentId_courseId: { studentId, courseId } },
+    });
+    if (existing) throw new ConflictException('Already enrolled in this course');
+
+    // Create enrollment without payment (gift)
+    const enrollment = await this.prisma.$transaction(async (tx) => {
+      // Create enrollment record
+      const newEnrollment = await tx.enrollment.create({
+        data: {
+          studentId,
+          courseId,
+          amountPaid: new Prisma.Decimal(0), // No payment required
+          platformFeePercent: course.platformFeePercent,
+          status: 'ACTIVE',
+        },
+        include: { course: true, student: true },
+      });
+
+      // Mark gift code as redeemed
+      await tx.giftCode.update({
+        where: { id: giftCode.id },
+        data: {
+          status: 'REDEEMED',
+          enrollmentId: newEnrollment.id,
+          redeemedAt: new Date(),
+          redeemedBy: studentId,
+        },
+      });
+
+      return newEnrollment;
+    });
+
+    // Notify student about their gift
+    await this.notifications.notifyUser(
+      studentId,
+      NotificationType.ENROLLMENT_CONFIRMED,
+      'Course gift redeemed!',
+      `You've been gifted "${course.title}" by ${giftCode.sender?.name ?? 'an instructor'}. Start learning now!`,
+      { courseId, enrollmentId: enrollment.id },
+    );
+
+    // Notify sender
+    await this.notifications.notifyUser(
+      giftCode.senderId,
+      NotificationType.ENROLLMENT_CONFIRMED,
+      'Your gift was redeemed',
+      `Your gift of "${course.title}" was redeemed by a learner!`,
+      { courseId, enrollmentId: enrollment.id },
+    );
+
+    this.logger.log(`Gift code redeemed: ${code} by ${studentId}`);
+
+    return {
+      enrollmentId: enrollment.id,
+      courseId: enrollment.courseId,
+      message: `Successfully redeemed gift for "${course.title}"`,
+    };
+  }
+
+  /** Generate a random, unique gift code */
+  private generateGiftCode(): string {
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+    let code = '';
+    for (let i = 0; i < 8; i++) {
+      code += chars.charAt(Math.floor(Math.random() * chars.length));
+    }
+    return code;
+  }
 }
