@@ -37,9 +37,9 @@ export class LessonsController {
       'The returned videoUrl is a short-lived signed URL (see videoUrlExpiresAt); ' +
       're-fetch the lesson to get a fresh one once it expires.',
   })
-  async findOne(@Param('id') id: string, @CurrentUser('id') userId: string) {
-    if (userId) {
-      await this.dripScheduleService.validateLessonAccess(userId, id);
+  async findOne(@Param('id') id: string, @CurrentUser() user: any) {
+    if (user?.id) {
+      await this.dripScheduleService.validateLessonAccess(user, id);
     }
     return this.lessonsService.findLessonForViewer(id);
   }
