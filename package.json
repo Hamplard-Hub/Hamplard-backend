@@ -10,6 +10,7 @@
   },
   "scripts": {
     "build": "nest build",
+    "typecheck:strict": "tsc --project tsconfig.strict.json --noEmit",
     "start": "nest start",
     "start:dev": "nest start --watch",
     "start:debug": "nest start --debug --watch",

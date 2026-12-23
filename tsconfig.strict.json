@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.json",
+  "include": [
+    "src/common/pipes/**/*.ts",
+    "src/common/validators/**/*.ts",
+    "src/modules/uploads/file-type.util.ts"
+  ],
+  "exclude": ["node_modules", "dist", "**/*.spec.ts"]
+}
