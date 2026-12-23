@@ -178,6 +178,7 @@ describe('CommentModerationService (Issue #286)', () => {
           discussionId: 'course-1',
           hidden: false,
           reviewStatus: { not: CommentReviewStatus.REJECTED },
+          deletedAt: null,
         },
         orderBy: { createdAt: 'desc' },
         skip: 0,
@@ -188,6 +189,7 @@ describe('CommentModerationService (Issue #286)', () => {
           discussionId: 'course-1',
           hidden: false,
           reviewStatus: { not: CommentReviewStatus.REJECTED },
+          deletedAt: null,
         },
       });
       expect(result).toEqual({
@@ -208,6 +210,7 @@ describe('CommentModerationService (Issue #286)', () => {
           discussionId: 'course-1',
           hidden: false,
           reviewStatus: { not: CommentReviewStatus.REJECTED },
+          deletedAt: null,
         },
         orderBy: { createdAt: 'desc' },
         skip: 20,
@@ -230,6 +233,7 @@ describe('CommentModerationService (Issue #286)', () => {
           discussionId: 'course-1',
           hidden: false,
           reviewStatus: { not: CommentReviewStatus.REJECTED },
+          deletedAt: null,
         },
         orderBy: { createdAt: 'desc' },
         skip: 40,
@@ -268,6 +272,7 @@ describe('CommentModerationService (Issue #286)', () => {
       expect(mockPrisma.discussionComment.findMany).toHaveBeenCalledWith({
         where: {
           flaggedCount: { gt: 0 },
+          deletedAt: null,
         },
         orderBy: { createdAt: 'desc' },
         skip: 0,
@@ -276,6 +281,7 @@ describe('CommentModerationService (Issue #286)', () => {
       expect(mockPrisma.discussionComment.count).toHaveBeenCalledWith({
         where: {
           flaggedCount: { gt: 0 },
+          deletedAt: null,
         },
       });
       expect(result).toEqual({
@@ -294,6 +300,7 @@ describe('CommentModerationService (Issue #286)', () => {
       expect(mockPrisma.discussionComment.findMany).toHaveBeenCalledWith({
         where: {
           flaggedCount: { gt: 0 },
+          deletedAt: null,
         },
         orderBy: { createdAt: 'desc' },
         skip: 20,
@@ -314,6 +321,7 @@ describe('CommentModerationService (Issue #286)', () => {
       expect(mockPrisma.discussionComment.findMany).toHaveBeenCalledWith({
         where: {
           flaggedCount: { gt: 0 },
+          deletedAt: null,
         },
         orderBy: { createdAt: 'desc' },
         skip: 20,
@@ -338,6 +346,177 @@ describe('CommentModerationService (Issue #286)', () => {
         }),
       );
       expect(result.meta).toEqual({ total: 0, page: 1, limit: 20 });
+    });
+  });
+
+  describe('updateComment & deleteComment (Issue #488)', () => {
+    it('lets the author edit an approved comment and sets editedAt while preserving moderation state', async () => {
+      mockPrisma.discussionComment.findUnique.mockResolvedValue({
+        ...baseComment,
+        flaggedCount: 0,
+        hidden: false,
+        reviewStatus: CommentReviewStatus.APPROVED,
+        moderationNotes: 'Reviewed and approved',
+      });
+      mockPrisma.discussionComment.update.mockImplementation(async ({ data }: any) => ({
+        ...baseComment,
+        ...data,
+        reviewStatus: CommentReviewStatus.APPROVED,
+        hidden: false,
+        flaggedCount: 0,
+        moderationNotes: 'Reviewed and approved',
+      }));
+
+      const result: any = await service.updateComment(
+        'comment-1',
+        'student-1',
+        { content: 'Updated clean comment' },
+        UserRole.STUDENT,
+      );
+
+      expect(mockPrisma.discussionComment.update).toHaveBeenCalledWith({
+        where: { id: 'comment-1' },
+        data: {
+          content: 'Updated clean comment',
+          editedAt: expect.any(Date),
+        },
+      });
+      expect(result.content).toBe('Updated clean comment');
+      expect(result.editedAt).toBeInstanceOf(Date);
+      expect(result.reviewStatus).toBe(CommentReviewStatus.APPROVED);
+      expect(result.hidden).toBe(false);
+      expect(result.moderationNotes).toBeUndefined();
+    });
+
+    it('preserves pending/hidden moderation state when author edits with clean content', async () => {
+      const pendingComment = {
+        ...baseComment,
+        hidden: true,
+        flaggedCount: 1,
+        reviewStatus: CommentReviewStatus.PENDING,
+        moderationNotes: 'Auto-flagged: scam',
+      };
+      mockPrisma.discussionComment.findUnique.mockResolvedValue(pendingComment);
+      mockPrisma.discussionComment.update.mockImplementation(async ({ data }: any) => ({
+        ...pendingComment,
+        ...data,
+      }));
+
+      const result: any = await service.updateComment(
+        'comment-1',
+        'student-1',
+        { content: 'Cleaned up text' },
+        UserRole.STUDENT,
+      );
+
+      expect(mockPrisma.discussionComment.update).toHaveBeenCalledWith({
+        where: { id: 'comment-1' },
+        data: {
+          content: 'Cleaned up text',
+          editedAt: expect.any(Date),
+        },
+      });
+      expect(result.hidden).toBe(true);
+      expect(result.flaggedCount).toBe(1);
+      expect(result.reviewStatus).toBe(CommentReviewStatus.PENDING);
+    });
+
+    it('flags an approved comment if an edit introduces banned content', async () => {
+      mockPrisma.discussionComment.findUnique.mockResolvedValue(baseComment);
+      mockPrisma.discussionComment.update.mockImplementation(async ({ data }: any) => ({
+        ...baseComment,
+        ...data,
+      }));
+
+      const result: any = await service.updateComment(
+        'comment-1',
+        'student-1',
+        { content: 'This is a scam' },
+        UserRole.STUDENT,
+      );
+
+      expect(result.hidden).toBe(true);
+      expect(result.flaggedCount).toBe(1);
+      expect(result.reviewStatus).toBe(CommentReviewStatus.PENDING);
+    });
+
+    it('rejects edits from non-authors with ForbiddenException', async () => {
+      mockPrisma.discussionComment.findUnique.mockResolvedValue(baseComment);
+
+      await expect(
+        service.updateComment('comment-1', 'other-user', { content: 'Hacked' }),
+      ).rejects.toThrow(ForbiddenException);
+      expect(mockPrisma.discussionComment.update).not.toHaveBeenCalled();
+    });
+
+    it('rejects edits on rejected comments with ForbiddenException', async () => {
+      mockPrisma.discussionComment.findUnique.mockResolvedValue({
+        ...baseComment,
+        reviewStatus: CommentReviewStatus.REJECTED,
+        hidden: true,
+      });
+
+      await expect(
+        service.updateComment('comment-1', 'student-1', { content: 'Edited' }),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('throws NotFoundException when editing a soft-deleted comment', async () => {
+      mockPrisma.discussionComment.findUnique.mockResolvedValue({
+        ...baseComment,
+        deletedAt: new Date(),
+      });
+
+      await expect(
+        service.updateComment('comment-1', 'student-1', { content: 'Edited' }),
+      ).rejects.toThrow(NotFoundException);
+    });
+
+    it('soft-deletes a comment for its author', async () => {
+      mockPrisma.discussionComment.findUnique.mockResolvedValue(baseComment);
+      mockPrisma.discussionComment.update.mockResolvedValue({
+        ...baseComment,
+        deletedAt: new Date(),
+      });
+
+      const result = await service.deleteComment('comment-1', 'student-1', UserRole.STUDENT);
+
+      expect(mockPrisma.discussionComment.update).toHaveBeenCalledWith({
+        where: { id: 'comment-1' },
+        data: { deletedAt: expect.any(Date) },
+      });
+      expect(result).toEqual({
+        message: 'Comment deleted',
+        id: 'comment-1',
+        deletedAt: expect.any(Date),
+      });
+    });
+
+    it('allows admins to soft-delete any comment and blocks non-authors', async () => {
+      mockPrisma.discussionComment.findUnique.mockResolvedValue(baseComment);
+      mockPrisma.discussionComment.update.mockResolvedValue({
+        ...baseComment,
+        deletedAt: new Date(),
+      });
+
+      await expect(
+        service.deleteComment('comment-1', 'other-student', UserRole.STUDENT),
+      ).rejects.toThrow(ForbiddenException);
+
+      await expect(
+        service.deleteComment('comment-1', 'admin-1', UserRole.ADMIN),
+      ).resolves.toEqual(expect.objectContaining({ id: 'comment-1' }));
+    });
+
+    it('throws NotFoundException in findCommentById when comment is soft-deleted', async () => {
+      mockPrisma.discussionComment.findUnique.mockResolvedValue({
+        ...baseComment,
+        deletedAt: new Date(),
+      });
+
+      await expect(service.findCommentById('comment-1', UserRole.ADMIN)).rejects.toThrow(
+        NotFoundException,
+      );
     });
   });
 });

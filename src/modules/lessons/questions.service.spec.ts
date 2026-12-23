@@ -16,6 +16,7 @@ describe('QuestionsService', () => {
       findMany: jest.fn(),
       count: jest.fn(),
       create: jest.fn(),
+      update: jest.fn(),
     },
     answer: {
       findUnique: jest.fn(),
@@ -447,6 +448,107 @@ describe('QuestionsService', () => {
       await expect(
         service.markBestAnswer('ans-1', 'other-instructor', UserRole.INSTRUCTOR),
       ).rejects.toThrow(ForbiddenException);
+    });
+  });
+
+  describe('edit and soft-delete (Issue #488)', () => {
+    it('edits a question authored by caller and sets editedAt', async () => {
+      mockPrisma.question.findUnique.mockResolvedValue({
+        id: 'q-1',
+        authorId: 'student-1',
+        title: 'Old title',
+        content: 'Old body',
+        deletedAt: null,
+      });
+      mockPrisma.question.update.mockResolvedValue({
+        id: 'q-1',
+        authorId: 'student-1',
+        title: 'New title',
+        content: 'Old body',
+        editedAt: new Date(),
+      });
+
+      const result = await service.updateQuestion('q-1', 'student-1', {
+        title: 'New title',
+      });
+
+      expect(mockPrisma.question.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: 'q-1' },
+          data: expect.objectContaining({
+            title: 'New title',
+            editedAt: expect.any(Date),
+          }),
+        }),
+      );
+      expect(result.title).toBe('New title');
+    });
+
+    it('rejects editing another user question with ForbiddenException', async () => {
+      mockPrisma.question.findUnique.mockResolvedValue({
+        id: 'q-1',
+        authorId: 'student-1',
+        deletedAt: null,
+      });
+
+      await expect(
+        service.updateQuestion('q-1', 'other-user', { title: 'Hacked title' }),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('soft-deletes a question for its author or admin', async () => {
+      mockPrisma.question.findUnique.mockResolvedValue({
+        id: 'q-1',
+        authorId: 'student-1',
+        deletedAt: null,
+      });
+      mockPrisma.question.update.mockResolvedValue({
+        id: 'q-1',
+        deletedAt: new Date(),
+      });
+
+      const result = await service.deleteQuestion('q-1', 'student-1', UserRole.STUDENT);
+      expect(mockPrisma.question.update).toHaveBeenCalledWith({
+        where: { id: 'q-1' },
+        data: { deletedAt: expect.any(Date) },
+      });
+      expect(result.message).toBe('Question deleted');
+    });
+
+    it('edits and soft-deletes an answer for its author', async () => {
+      mockPrisma.answer.findUnique.mockResolvedValue({
+        id: 'ans-1',
+        authorId: 'student-2',
+        deletedAt: null,
+        question: { deletedAt: null },
+      });
+      mockPrisma.answer.update.mockResolvedValue({
+        id: 'ans-1',
+        content: 'Updated answer',
+        editedAt: new Date(),
+      });
+
+      const edited = await service.updateAnswer('ans-1', 'student-2', {
+        content: 'Updated answer',
+      });
+      expect(edited.content).toBe('Updated answer');
+
+      const deleted = await service.deleteAnswer('ans-1', 'student-2', UserRole.STUDENT);
+      expect(deleted.message).toBe('Answer deleted');
+      expect(mockPrisma.answer.update).toHaveBeenCalledWith({
+        where: { id: 'ans-1' },
+        data: { deletedAt: expect.any(Date), isBestAnswer: false },
+      });
+    });
+
+    it('throws NotFoundException when fetching a soft-deleted question thread', async () => {
+      mockPrisma.question.findUnique.mockResolvedValue({
+        id: 'q-1',
+        deletedAt: new Date(),
+        answers: [],
+      });
+
+      await expect(service.getQuestionThread('q-1')).rejects.toThrow(NotFoundException);
     });
   });
 });

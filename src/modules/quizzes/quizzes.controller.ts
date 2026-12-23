@@ -13,6 +13,7 @@ import {
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { QuizzesService } from './quizzes.service';
 import { CreateQuestionDto, UpdateQuestionDto, ReorderQuestionsDto } from './dto/create-question.dto';
+import { UpdateQuizPolicyDto } from './dto/update-quiz-policy.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../../common/guards/roles.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -46,6 +47,25 @@ export class QuizzesController {
     @CurrentUser('role') userRole: string,
   ) {
     return this.quizzesService.createQuestion(lessonId, dto, userId, userRole);
+  }
+
+  @Patch('lessons/:lessonId/policy')
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.INSTRUCTOR, UserRole.ADMIN)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Configure quiz pass mark, attempt limit and cooldown for a lesson (owner/admin)' })
+  updateQuizPolicy(
+    @Param('lessonId') lessonId: string,
+    @Body() dto: UpdateQuizPolicyDto,
+    @CurrentUser() user: { id: string; stellarAddress?: string | null; role: string },
+  ) {
+    return this.quizzesService.updateQuizPolicy(
+      lessonId,
+      dto,
+      user.id,
+      user.role,
+      user.stellarAddress,
+    );
   }
 
   @Get('questions/:id')

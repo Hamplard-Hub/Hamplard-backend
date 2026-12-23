@@ -103,6 +103,7 @@ enum NotificationType {
   COURSE_INTEREST_REMINDER
   COURSE_ANNOUNCEMENT   // instructor announcement to enrolled students
   COURSE_SUBMITTED_FOR_REVIEW // for admins
+  REVIEW_REPLY          // instructor replied to a student's course review
 }
 
 enum RefundStatus {
@@ -1061,6 +1062,7 @@ model Exam {
   passingScore  Int           @default(70) // percentage 0-100
   cooldownHours Int           @default(24) // retake cooldown in hours
   questions     Json          // Array of exam questions with correct answers
+  version       Int           @default(1)
   createdAt     DateTime      @default(now())
   updatedAt     DateTime      @updatedAt
 
@@ -1074,6 +1076,7 @@ model ExamAttempt {
   id          String   @id @default(uuid())
   examId      String
   studentId   String
+  examVersion Int      @default(1)
   score       Int      // score percentage achieved
   passed      Boolean
   answers     Json?    // Submitted answers
@@ -1287,13 +1290,16 @@ model ModerationFlag {
 }
 
 model CourseReview {
-  id        String   @id @default(uuid())
-  courseId  String
-  studentId String
-  rating    Int      // 1-5
-  comment   String?
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  id              String    @id @default(uuid())
+  courseId        String
+  studentId       String
+  rating          Int       // 1-5
+  comment         String?
+  instructorReply String?
+  repliedAt       DateTime?
+  replyUpdatedAt  DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
 
   // Relations
   course  Course @relation(fields: [courseId], references: [id])
@@ -1369,13 +1375,15 @@ model StudentBadge {
 }
 
 model Question {
-  id        String   @id @default(uuid())
+  id        String    @id @default(uuid())
   lessonId  String
   authorId  String
   title     String
   content   String
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  editedAt  DateTime?
+  deletedAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
 
   // Relations
   lesson  Lesson   @relation(fields: [lessonId], references: [id])
@@ -1387,13 +1395,15 @@ model Question {
 }
 
 model Answer {
-  id           String   @id @default(uuid())
+  id           String    @id @default(uuid())
   questionId   String
   authorId     String
   content      String
-  isBestAnswer Boolean  @default(false)
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  isBestAnswer Boolean   @default(false)
+  editedAt     DateTime?
+  deletedAt    DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
 
   // Relations
   question Question @relation(fields: [questionId], references: [id])
@@ -1412,6 +1422,8 @@ model DiscussionComment {
   flaggedCount    Int                  @default(0)
   reviewStatus    CommentReviewStatus  @default(PENDING)
   moderationNotes String?
+  editedAt        DateTime?
+  deletedAt       DateTime?
   createdAt       DateTime             @default(now())
   updatedAt       DateTime             @updatedAt
 

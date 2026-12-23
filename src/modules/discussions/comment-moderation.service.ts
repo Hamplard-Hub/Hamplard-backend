@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { CreateCommentDto } from './dto/create-comment.dto';
+import { UpdateCommentDto } from './dto/update-comment.dto';
 import { ReviewCommentDto } from './dto/review-comment.dto';
 import { CommentReviewStatus, EnrollmentStatus, UserRole } from '@prisma/client';
 import Filter = require('bad-words');
@@ -107,6 +108,79 @@ export class CommentModerationService {
     });
   }
 
+  async updateComment(
+    id: string,
+    authorId: string,
+    dto: UpdateCommentDto,
+    callerRole?: UserRole,
+  ) {
+    const comment = await this.prisma.discussionComment.findUnique({ where: { id } });
+    if (!comment || comment.deletedAt) {
+      throw new NotFoundException(`Comment ${id} not found`);
+    }
+
+    if (comment.authorId !== authorId) {
+      throw new ForbiddenException('You can only edit your own comments');
+    }
+
+    if (comment.reviewStatus === CommentReviewStatus.REJECTED) {
+      throw new ForbiddenException('Rejected comments cannot be edited');
+    }
+
+    const scan = this.scanContent(dto.content);
+    const editedAt = new Date();
+
+    const data: Record<string, any> = {
+      content: dto.content,
+      editedAt,
+    };
+
+    if (scan.isFlagged) {
+      const flaggedCount = comment.flaggedCount + 1;
+      const autoFlagNote = `Auto-flagged: ${scan.reasons.join(', ')}`;
+      data.flaggedCount = flaggedCount;
+      data.hidden = comment.hidden || flaggedCount >= this.autoHideThreshold;
+      data.reviewStatus =
+        comment.reviewStatus === CommentReviewStatus.APPROVED
+          ? CommentReviewStatus.PENDING
+          : comment.reviewStatus;
+      data.moderationNotes = comment.moderationNotes
+        ? `${comment.moderationNotes}; ${autoFlagNote}`
+        : autoFlagNote;
+    }
+
+    const updated = await this.prisma.discussionComment.update({
+      where: { id },
+      data,
+    });
+
+    if (callerRole === UserRole.ADMIN) {
+      return updated;
+    }
+
+    const { moderationNotes: _moderationNotes, ...publicComment } = updated;
+    return publicComment;
+  }
+
+  async deleteComment(id: string, userId: string, callerRole?: UserRole) {
+    const comment = await this.prisma.discussionComment.findUnique({ where: { id } });
+    if (!comment || comment.deletedAt) {
+      throw new NotFoundException(`Comment ${id} not found`);
+    }
+
+    if (comment.authorId !== userId && callerRole !== UserRole.ADMIN) {
+      throw new ForbiddenException('You can only delete your own comments');
+    }
+
+    const deletedAt = new Date();
+    await this.prisma.discussionComment.update({
+      where: { id },
+      data: { deletedAt },
+    });
+
+    return { message: 'Comment deleted', id, deletedAt };
+  }
+
   async findCommentsForDiscussion(discussionId: string, page = 1, limit = 20) {
     const pageNum = Number(page) > 0 ? Number(page) : 1;
     const limitNum = Number(limit) > 0 ? Number(limit) : 20;
@@ -116,6 +190,7 @@ export class CommentModerationService {
       discussionId,
       hidden: false,
       reviewStatus: { not: CommentReviewStatus.REJECTED },
+      deletedAt: null,
     };
 
     const [data, total] = await this.prisma.$transaction([
@@ -140,7 +215,7 @@ export class CommentModerationService {
 
   async findCommentById(id: string, viewerRole?: UserRole | null) {
     const comment = await this.prisma.discussionComment.findUnique({ where: { id } });
-    if (!comment) {
+    if (!comment || comment.deletedAt) {
       throw new NotFoundException(`Comment ${id} not found`);
     }
 
@@ -166,6 +241,7 @@ export class CommentModerationService {
       flaggedCount: {
         gt: 0,
       },
+      deletedAt: null,
     };
 
     const [data, total] = await this.prisma.$transaction([
@@ -194,12 +270,14 @@ export class CommentModerationService {
         flaggedCount: {
           gt: 0,
         },
+        deletedAt: null,
       },
     });
 
     const pendingCount = await this.prisma.discussionComment.count({
       where: {
         reviewStatus: CommentReviewStatus.PENDING,
+        deletedAt: null,
       },
     });
 
@@ -210,6 +288,11 @@ export class CommentModerationService {
   }
 
   async moderateComment(id: string, dto: ReviewCommentDto) {
+    const existing = await this.prisma.discussionComment.findUnique({ where: { id } });
+    if (!existing || existing.deletedAt) {
+      throw new NotFoundException(`Comment ${id} not found`);
+    }
+
     const isRejected = dto.reviewStatus === CommentReviewStatus.REJECTED;
 
     return this.prisma.discussionComment.update({
