@@ -582,6 +582,8 @@ model CourseModule {
   course   Course   @relation(fields: [courseId], references: [id])
   lessons  Lesson[]
 
+  // Issue #581: Course curriculum queries filter by courseId.
+  @@index([courseId])
   @@map("course_modules")
 }
 
@@ -618,6 +620,8 @@ model Lesson {
   dripConfig  LessonDripConfig?
   dripUnlocks EnrollmentLessonUnlock[]
 
+  // Issue #581: Course curriculum queries filter by moduleId.
+  @@index([moduleId])
   @@map("lessons")
 }
 
@@ -758,6 +762,9 @@ model Enrollment {
   @@index([courseId, status])
   // "My courses" lists a student's enrollments newest first.
   @@index([studentId, enrolledAt])
+  // Issue #582: Coupon and referral report queries use these.
+  @@index([couponId])
+  @@index([referralRewardId])
   @@map("enrollments")
 }
 
@@ -789,6 +796,9 @@ model CheckoutQuote {
   // Enrollment looks up the caller's live quotes for a course.
   @@index([studentId, courseId])
   @@index([expiresAt])
+  // Issue #582: Checkout quote lookup by coupon and referral reward.
+  @@index([couponId])
+  @@index([referralRewardId])
   @@map("checkout_quotes")
 }
 
@@ -1204,6 +1214,8 @@ model Payout {
 
   @@index([instructorId])
   @@index([status])
+  // Issue #583: Payout processing and user deletion.
+  @@index([scheduleId])
   @@map("payouts")
 }
 
@@ -1231,6 +1243,9 @@ model Coupon {
   course      Course?       @relation(fields: [courseId], references: [id])
   redemptions CouponRedemption[]
 
+  // Issue #582: Coupon usage counts and stats queries.
+  @@index([courseId])
+  @@index([createdById])
   @@map("coupons")
 }
 
@@ -1276,6 +1291,9 @@ model Dispute {
 
   @@index([filedById])
   @@index([status])
+  // Issue #583: Admin queues and user deletion cascade checks.
+  @@index([resolvedById])
+  @@index([referenceId])
   @@map("disputes")
 }
 
@@ -1303,6 +1321,8 @@ model KycSubmission {
 
   @@index([instructorId])
   @@index([status])
+  // Issue #583: Admin queues and user deletion cascade checks.
+  @@index([reviewedById])
   @@map("kyc_submissions")
 }
 
@@ -1337,6 +1357,8 @@ model ModerationFlag {
   @@index([reporterId])
   // Moderation queue: `WHERE status IN (...) ORDER BY createdAt`.
   @@index([status, createdAt])
+  // Issue #583: Admin queues and user deletion cascade checks.
+  @@index([resolvedById])
   @@map("moderation_flags")
 }
 
@@ -1511,6 +1533,9 @@ model EnrollmentFraudFlag {
   @@index([studentId])
   @@index([status])
   @@index([riskLevel])
+  // Issue #583: Admin queues and user deletion cascade checks.
+  @@index([reviewedById])
+  @@index([blockedCourseId])
   @@map("enrollment_fraud_flags")
 }
 
@@ -1656,6 +1681,8 @@ model Referral {
 
   @@index([referrerId])
   @@index([status])
+  // Issue #582: Referral report queries.
+  @@index([referralCodeId])
   @@map("referrals")
 }
 
@@ -1680,6 +1707,8 @@ model ReferralReward {
 
   @@index([beneficiaryId, status])
   @@index([referralId])
+  // Issue #582: Referral reward queries.
+  @@index([enrollmentId])
   @@map("referral_rewards")
 }
 

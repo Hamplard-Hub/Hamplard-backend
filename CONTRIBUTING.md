@@ -597,6 +597,80 @@ git push origin --delete feature/your-feature-name
 
 ---
 
+## Scheduled Jobs (Cron Tasks)
+
+### Single-Instance Cron Decorator (Issue #580)
+
+All scheduled jobs must run on only one API instance across the cluster. Use the `@SingleInstanceCron()` decorator for this:
+
+```typescript
+import { Injectable, Logger } from '@nestjs/common';
+import { SingleInstanceCron } from '../../common/decorators/single-instance-cron.decorator';
+import { DistributedLockService } from '../../common/scheduling/distributed-lock.service';
+
+@Injectable()
+export class MyJobService {
+  private readonly logger = new Logger(MyJobService.name);
+
+  constructor(private readonly lockService: DistributedLockService) {}
+
+  // Run once daily at 2 AM UTC, with a 1-hour lock TTL
+  @SingleInstanceCron('0 2 * * *', 'my-job-name', 3600000)
+  async runJob() {
+    this.logger.log('Running job on a single instance');
+    // Job logic here
+  }
+}
+```
+
+### Parameters
+
+- **expression**: NestJS cron expression (e.g., `'0 2 * * *'` for 2 AM daily)
+- **lockName**: Unique identifier for the lock (e.g., `'audit-log-cleanup'`)
+- **ttlMs**: Lock time-to-live in milliseconds (should exceed expected job duration + network latency)
+
+### How It Works
+
+1. When the cron job triggers on any instance, it attempts to acquire a distributed Redis lock
+2. Only one instance can hold the lock at a time
+3. The job runs only on the instance that acquired the lock
+4. The lock auto-releases after the TTL expires (safe if the job crashes)
+5. Other instances skip the job for that cycle
+
+### Best Practices
+
+- **Lock TTL**: Set TTL to 1.5–2x the expected job duration to account for execution variance
+- **Lock name**: Use a descriptive, unique name (e.g., `'drip-schedule-sync'`, `'audit-log-cleanup'`)
+- **Error handling**: Always wrap job logic in try/catch; a crash on the lock holder won't block other instances next cycle
+- **Logging**: Log when the job starts and completes; include lock status if relevant
+
+### Fallback: Manual Lock Control
+
+If you need fine-grained control, use `DistributedLockService` directly:
+
+```typescript
+import { DistributedLockService } from '../../common/scheduling/distributed-lock.service';
+
+@Cron('0 2 * * *')
+async runJob() {
+  const acquired = await this.lockService.acquireLock('my-job', 3600000);
+  if (!acquired) return; // Another instance is running this job
+
+  try {
+    // Job logic
+  } finally {
+    await this.lockService.releaseLock('my-job');
+  }
+}
+
+// Or use the helper:
+await this.lockService.withLock('my-job', 3600000, async () => {
+  // Job logic (auto-releases after)
+});
+```
+
+---
+
 ## Database Migrations
 
 ### Creating a Migration
