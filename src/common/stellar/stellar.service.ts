@@ -9,24 +9,71 @@ import {
   TransactionBuilder,
   BASE_FEE,
   Keypair,
+  Account,
   scValToNative,
   xdr,
 } from '@stellar/stellar-sdk';
 
 export const CONTRACT_EVENT_PAGE_LIMIT = 100;
 
+/** Health status of a single RPC endpoint. */
+export interface RpcEndpointHealth {
+  url: string;
+  healthy: boolean;
+  latencyMs?: number;
+  lastCheckedAt?: Date;
+  lastError?: string;
+}
+
 function isStellarNetwork(value: string): value is StellarNetwork {
   return Object.values(StellarNetwork).some((network) => network === value);
+}
+
+function validateRpcUrl(
+  rpcUrl: string,
+  networkName: StellarNetwork,
+): { parsedUrl: URL; allowHttp: boolean } {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rpcUrl);
+  } catch {
+    throw new Error(`STELLAR_RPC_URL must be a valid URL: "${rpcUrl}"`);
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new Error('STELLAR_RPC_URL must use HTTP or HTTPS');
+  }
+
+  const hostname = parsedUrl.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
+  const isLocalhost =
+    hostname === 'localhost' ||
+    hostname.endsWith('.localhost') ||
+    hostname === '::1' ||
+    (isIP(hostname) === 4 && hostname.startsWith('127.'));
+  const isHttp = parsedUrl.protocol === 'http:';
+
+  if (isHttp && networkName === StellarNetwork.Mainnet) {
+    throw new Error('HTTP RPC URLs are not allowed for the Stellar mainnet');
+  }
+
+  const allowHttp = networkName === StellarNetwork.Standalone || isLocalhost;
+  if (isHttp && !allowHttp) {
+    throw new Error('HTTP RPC URLs are only allowed for localhost or the standalone network');
+  }
+
+  return { parsedUrl, allowHttp };
 }
 
 /**
  * StellarService
  *
  * Provides:
- *  - Soroban RPC client for querying the Stellar network
+ *  - Soroban RPC client for querying the Stellar network, with multi-endpoint
+ *    failover (issue #600): configure STELLAR_RPC_URLS as a comma-separated
+ *    list; falls back to the single STELLAR_RPC_URL for backward compatibility.
  *  - Contract event fetching (EventsService poller)
  *  - Read-only contract simulation (is_enrolled, verify_certificate, etc.)
  *  - USDC / stroops conversion helpers
+ *  - RPC health status exposed via getHealthStatus() for the readiness endpoint
  *
  * This service does NOT submit write transactions — all writes are signed
  * by the user's Freighter wallet in the frontend. The admin wallet address
@@ -37,14 +84,19 @@ function isStellarNetwork(value: string): value is StellarNetwork {
 export class StellarService implements OnModuleInit {
   private readonly logger = new Logger(StellarService.name);
 
-  private rpcClient: SorobanRpc.Server;
+  /** All configured RPC clients in priority order. */
+  private rpcClients: SorobanRpc.Server[] = [];
+  /** Tracks last-known health for each client by its URL. */
+  private rpcHealth: Map<string, RpcEndpointHealth> = new Map();
+  /** Index into rpcClients for the currently active client. */
+  private activeIndex = 0;
+
   private networkPassphrase: string;
   private contractId: string;
 
   constructor(private readonly config: ConfigService) {}
 
   async onModuleInit() {
-    const rpcUrl = this.config.get<string>('STELLAR_RPC_URL')?.trim();
     const networkName = this.config.get<string>('STELLAR_NETWORK', StellarNetwork.Testnet);
     const contractId = this.config.get<string>('HAMPLARD_CONTRACT_ID')?.trim();
 
@@ -53,41 +105,31 @@ export class StellarService implements OnModuleInit {
         `Invalid STELLAR_NETWORK "${networkName}". Expected one of: ${Object.values(StellarNetwork).join(', ')}`,
       );
     }
-    if (!rpcUrl) {
-      throw new Error('STELLAR_RPC_URL is required');
-    }
     if (!contractId) {
       throw new Error('HAMPLARD_CONTRACT_ID is required');
     }
 
-    let parsedRpcUrl: URL;
-    try {
-      parsedRpcUrl = new URL(rpcUrl);
-    } catch {
-      throw new Error(`STELLAR_RPC_URL must be a valid URL: "${rpcUrl}"`);
-    }
-    if (parsedRpcUrl.protocol !== 'http:' && parsedRpcUrl.protocol !== 'https:') {
-      throw new Error('STELLAR_RPC_URL must use HTTP or HTTPS');
-    }
+    // Resolve RPC URLs: STELLAR_RPC_URLS (comma-separated) takes priority.
+    const multiUrls = this.config.get<string>('STELLAR_RPC_URLS');
+    const singleUrl = this.config.get<string>('STELLAR_RPC_URL')?.trim();
 
-    const hostname = parsedRpcUrl.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
-    const isLocalhost =
-      hostname === 'localhost' ||
-      hostname.endsWith('.localhost') ||
-      hostname === '::1' ||
-      (isIP(hostname) === 4 && hostname.startsWith('127.'));
-    const isHttp = parsedRpcUrl.protocol === 'http:';
+    const rawUrls: string[] = multiUrls
+      ? multiUrls.split(',').map((u) => u.trim()).filter(Boolean)
+      : singleUrl
+        ? [singleUrl]
+        : [];
 
-    if (isHttp && networkName === StellarNetwork.Mainnet) {
-      throw new Error('HTTP RPC URLs are not allowed for the Stellar mainnet');
+    if (rawUrls.length === 0) {
+      throw new Error('At least one RPC URL is required (STELLAR_RPC_URL or STELLAR_RPC_URLS)');
     }
 
-    const allowHttp = networkName === StellarNetwork.Standalone || isLocalhost;
-    if (isHttp && !allowHttp) {
-      throw new Error('HTTP RPC URLs are only allowed for localhost or the standalone network');
+    for (const rpcUrl of rawUrls) {
+      const { allowHttp } = validateRpcUrl(rpcUrl, networkName as StellarNetwork);
+      const client = new SorobanRpc.Server(rpcUrl, { allowHttp });
+      this.rpcClients.push(client);
+      this.rpcHealth.set(rpcUrl, { url: rpcUrl, healthy: true });
     }
 
-    this.rpcClient = new SorobanRpc.Server(rpcUrl, { allowHttp });
     this.contractId = contractId;
     const networkPassphrases: Record<StellarNetwork, string> = {
       [StellarNetwork.Testnet]: Networks.TESTNET,
@@ -95,22 +137,151 @@ export class StellarService implements OnModuleInit {
       [StellarNetwork.Futurenet]: Networks.FUTURENET,
       [StellarNetwork.Standalone]: Networks.STANDALONE,
     };
-    this.networkPassphrase = networkPassphrases[networkName];
+    this.networkPassphrase = networkPassphrases[networkName as StellarNetwork];
 
-    this.logger.log(`Stellar connected to ${networkName} (${rpcUrl})`);
+    this.logger.log(
+      `Stellar connected to ${networkName} with ${rawUrls.length} RPC endpoint(s): ${rawUrls.join(', ')}`,
+    );
     this.logger.log(`Hamplard contract: ${this.contractId}`);
   }
 
   // ----------------------------------------------------------
-  // RPC ACCESS
+  // RPC FAILOVER
   // ----------------------------------------------------------
 
-  getClient(): SorobanRpc.Server      { return this.rpcClient; }
+  /**
+   * Returns the currently active RPC client.
+   * If the active client is marked unhealthy, cycles through the list
+   * to find a healthy one (best-effort; wraps around).
+   */
+  private getActiveClient(): SorobanRpc.Server {
+    const urls = Array.from(this.rpcHealth.keys());
+
+    // Try to find a healthy client starting from activeIndex.
+    for (let i = 0; i < this.rpcClients.length; i++) {
+      const idx = (this.activeIndex + i) % this.rpcClients.length;
+      const url = urls[idx];
+      if (this.rpcHealth.get(url)?.healthy !== false) {
+        this.activeIndex = idx;
+        return this.rpcClients[idx];
+      }
+    }
+
+    // All endpoints are unhealthy — use the first one as a last resort.
+    this.activeIndex = 0;
+    return this.rpcClients[0];
+  }
+
+  /**
+   * Execute an RPC call with automatic failover.
+   * On failure, marks the current endpoint unhealthy, advances to the next,
+   * and retries — until all endpoints have been tried.
+   */
+  private async withFailover<T>(fn: (client: SorobanRpc.Server, url: string) => Promise<T>): Promise<T> {
+    const urls = Array.from(this.rpcHealth.keys());
+    const startIndex = this.activeIndex;
+
+    for (let attempt = 0; attempt < this.rpcClients.length; attempt++) {
+      const idx = (startIndex + attempt) % this.rpcClients.length;
+      const client = this.rpcClients[idx];
+      const url = urls[idx];
+
+      try {
+        const result = await fn(client, url);
+        // Mark healthy on success.
+        this.rpcHealth.set(url, {
+          url,
+          healthy: true,
+          lastCheckedAt: new Date(),
+          lastError: undefined,
+        });
+        this.activeIndex = idx;
+        return result;
+      } catch (error) {
+        const errorMsg = error instanceof Error ? error.message : String(error);
+        this.logger.warn(`RPC endpoint ${url} failed: ${errorMsg}`);
+        this.rpcHealth.set(url, {
+          url,
+          healthy: false,
+          lastCheckedAt: new Date(),
+          lastError: errorMsg,
+        });
+
+        if (attempt < this.rpcClients.length - 1) {
+          this.logger.log(
+            `Failing over from ${url} to next available RPC endpoint (attempt ${attempt + 2}/${this.rpcClients.length})`,
+          );
+        }
+      }
+    }
+
+    throw new Error(
+      `All ${this.rpcClients.length} Stellar RPC endpoint(s) are unavailable. ` +
+      `Endpoints tried: ${urls.join(', ')}`,
+    );
+  }
+
+  // ----------------------------------------------------------
+  // RPC HEALTH STATUS
+  // ----------------------------------------------------------
+
+  /**
+   * Returns the current health status of every configured RPC endpoint.
+   * Exposed to the health controller for the readiness check (issue #600).
+   */
+  getRpcHealthStatus(): { allHealthy: boolean; endpoints: RpcEndpointHealth[] } {
+    const endpoints = Array.from(this.rpcHealth.values());
+    const allHealthy = endpoints.every((e) => e.healthy);
+    return { allHealthy, endpoints };
+  }
+
+  /**
+   * Probe all configured RPC endpoints and update their health status.
+   * Called by the health controller during the readiness check.
+   */
+  async probeAllEndpoints(): Promise<{ allHealthy: boolean; endpoints: RpcEndpointHealth[] }> {
+    const urls = Array.from(this.rpcHealth.keys());
+
+    await Promise.allSettled(
+      this.rpcClients.map(async (client, idx) => {
+        const url = urls[idx];
+        const start = Date.now();
+        try {
+          await client.getLatestLedger();
+          this.rpcHealth.set(url, {
+            url,
+            healthy: true,
+            latencyMs: Date.now() - start,
+            lastCheckedAt: new Date(),
+            lastError: undefined,
+          });
+        } catch (error) {
+          const errorMsg = error instanceof Error ? error.message : String(error);
+          this.rpcHealth.set(url, {
+            url,
+            healthy: false,
+            latencyMs: Date.now() - start,
+            lastCheckedAt: new Date(),
+            lastError: errorMsg,
+          });
+        }
+      }),
+    );
+
+    return this.getRpcHealthStatus();
+  }
+
+  // ----------------------------------------------------------
+  // RPC ACCESS (backward-compatible)
+  // ----------------------------------------------------------
+
+  /** Returns the active RPC client (use withFailover for resilient calls). */
+  getClient(): SorobanRpc.Server      { return this.getActiveClient(); }
   getNetworkPassphrase(): string       { return this.networkPassphrase; }
   getContractId(): string              { return this.contractId; }
 
   async getLatestLedger(): Promise<number> {
-    const info = await this.rpcClient.getLatestLedger();
+    const info = await this.withFailover((client) => client.getLatestLedger());
     return info.sequence;
   }
 
@@ -124,18 +295,21 @@ export class StellarService implements OnModuleInit {
     cursor?: string,
   ): Promise<SorobanRpc.Api.GetEventsResponse> {
     try {
-      return await this.rpcClient.getEvents({
-        ...(cursor ? { cursor } : { startLedger }),
-        filters: [
-          {
-            type: 'contract',
-            contractIds: [this.contractId],
-          },
-        ],
-        limit: CONTRACT_EVENT_PAGE_LIMIT,
-      });
+      return await this.withFailover((client) =>
+        client.getEvents({
+          ...(cursor ? { cursor } : { startLedger }),
+          filters: [
+            {
+              type: 'contract',
+              contractIds: [this.contractId],
+            },
+          ],
+          limit: CONTRACT_EVENT_PAGE_LIMIT,
+        }),
+      );
     } catch (error) {
-      this.logger.error(`Failed to fetch events from ${cursor ? 'cursor' : `ledger ${startLedger}`}`, error.message);
+      const errorMsg = error instanceof Error ? error.message : String(error);
+      this.logger.error(`Failed to fetch events from ${cursor ? 'cursor' : `ledger ${startLedger}`}`, errorMsg);
       throw error;
     }
   }
@@ -148,15 +322,11 @@ export class StellarService implements OnModuleInit {
    * Simulate a read-only contract call — no gas, no signing.
    * Used to check on-chain state (is_enrolled, verify_certificate).
    */
-  async simulateCall(method: string, args: xdr.ScVal[]): Promise<any> {
+  async simulateCall(method: string, args: xdr.ScVal[]): Promise<unknown> {
     try {
       const contract    = new Contract(this.contractId);
       const dummyKeypair = Keypair.random();
-      const dummyAccount = {
-        accountId: () => dummyKeypair.publicKey(),
-        sequenceNumber: () => '0',
-        incrementSequenceNumber: () => {},
-      } as any;
+      const dummyAccount = new Account(dummyKeypair.publicKey(), '0');
 
       const tx = new TransactionBuilder(dummyAccount, {
         fee: BASE_FEE,
@@ -166,7 +336,7 @@ export class StellarService implements OnModuleInit {
         .setTimeout(30)
         .build();
 
-      const simulation = await this.rpcClient.simulateTransaction(tx);
+      const simulation = await this.withFailover((client) => client.simulateTransaction(tx));
       if (SorobanRpc.Api.isSimulationError(simulation)) {
         throw new Error(`Simulation error: ${simulation.error}`);
       }
@@ -175,7 +345,8 @@ export class StellarService implements OnModuleInit {
       }
       return null;
     } catch (error) {
-      this.logger.error(`simulateCall(${method}) failed`, error.message);
+      const errorMsg = error instanceof Error ? error.message : String(error);
+      this.logger.error(`simulateCall(${method}) failed`, errorMsg);
       throw error;
     }
   }
@@ -203,12 +374,13 @@ export class StellarService implements OnModuleInit {
       ]);
       return { valid: Boolean(result) };
     } catch (error) {
-      this.logger.error(`verifyCertificateOnChain(${certificateId}) failed: ${error.message}`);
+      const err = error as Error & { code?: string };
+      this.logger.error(`verifyCertificateOnChain(${certificateId}) failed: ${err.message}`);
       return {
         valid: false,
         error: {
-          code: error.code || 'UNKNOWN_ERROR',
-          message: error.message,
+          code: err.code ?? 'UNKNOWN_ERROR',
+          message: err.message,
         },
       };
     }
@@ -224,20 +396,21 @@ export class StellarService implements OnModuleInit {
     txHash: string,
   ): Promise<{ status: string; successful: boolean } | null> {
     try {
-      const result = await this.rpcClient.getTransaction(txHash);
+      const result = await this.withFailover((client) => client.getTransaction(txHash));
       return {
         status: result.status,
         successful: result.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS,
       };
     } catch (error) {
+      const err = error as Error;
       // NOT_FOUND means the hash doesn't exist in the ledger
-      if (error.message?.includes('NOT_FOUND')) {
+      if (err.message?.includes('NOT_FOUND')) {
         this.logger.warn(`Transaction ${txHash} not found on-chain`);
         return null;
       }
       
       // Any other error is treated as an RPC/network failure (throw 503)
-      this.logger.error(`getTransactionStatus(${txHash}) RPC error: ${error.message}`);
+      this.logger.error(`getTransactionStatus(${txHash}) RPC error: ${err.message}`);
       throw error;
     }
   }
@@ -267,7 +440,7 @@ export class StellarService implements OnModuleInit {
     amountPaid: number;
   }> {
     try {
-      const result = await this.rpcClient.getTransaction(txHash);
+      const result = await this.withFailover((client) => client.getTransaction(txHash));
 
       // 1. Tx must have succeeded
       if (result.status !== SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
@@ -282,11 +455,13 @@ export class StellarService implements OnModuleInit {
       }
 
       // Fetch contract events from this transaction
-      const events = await this.rpcClient.getEvents({
-        startLedger: result.ledger,
-        filters: [{ type: 'contract', contractIds: [this.contractId] }],
-        limit: 100,
-      });
+      const events = await this.withFailover((client) =>
+        client.getEvents({
+          startLedger: result.ledger,
+          filters: [{ type: 'contract', contractIds: [this.contractId] }],
+          limit: 100,
+        }),
+      );
 
       // Look for contract invocation event with enroll method call
       let verifiedData: {
@@ -298,10 +473,10 @@ export class StellarService implements OnModuleInit {
       } | null = null;
 
       for (const event of events.events) {
-        const anyEvent = event as any;
+        const anyEvent = event as { type?: string; event?: { topics?: xdr.ScVal[]; data?: xdr.ScVal } };
         if (anyEvent.type === 'contract') {
           const eventData = anyEvent.event;
-          if (eventData.topics && eventData.data) {
+          if (eventData?.topics && eventData?.data) {
             try {
               // Extract contract ID from event
               const contractIdTopic = eventData.topics?.[0];
@@ -327,7 +502,11 @@ export class StellarService implements OnModuleInit {
                 }
 
                 // Extract enrollment parameters from event data
-                const parsed = scValToNative(eventData.data);
+                const parsed = scValToNative(eventData.data) as {
+                  student?: string;
+                  courseId?: string;
+                  amount?: string;
+                };
 
                 // Verify student address
                 if (parsed.student !== expectedStudentAddress) {
@@ -347,7 +526,7 @@ export class StellarService implements OnModuleInit {
                   throw new Error('Course ID mismatch: transaction is for a different course');
                 }
 
-                const amountFromTx = Number(parsed.amount || '0');
+                const amountFromTx = Number(parsed.amount ?? '0');
                 
                 // Verify amount >= minimum (course price)
                 if (amountFromTx < expectedMinAmount) {
@@ -362,8 +541,8 @@ export class StellarService implements OnModuleInit {
                 }
 
                 verifiedData = {
-                  contractId: contractIdFromEvent,
-                  method: methodFromEvent,
+                  contractId: String(contractIdFromEvent),
+                  method: String(methodFromEvent),
                   studentAddress: parsed.student,
                   courseId: parsed.courseId,
                   amountPaid: amountFromTx,
@@ -371,7 +550,8 @@ export class StellarService implements OnModuleInit {
                 break;
               }
             } catch (err) {
-              this.logger.debug(`Failed to parse enrollment event: ${err.message}`);
+              const e = err as Error;
+              this.logger.debug(`Failed to parse enrollment event: ${e.message}`);
             }
           }
         }
@@ -392,7 +572,8 @@ export class StellarService implements OnModuleInit {
         amountPaid: verifiedData.amountPaid,
       };
     } catch (error) {
-      this.logger.error(`verifyEnrollmentTransaction(${txHash}) failed: ${error.message}`);
+      const err = error as Error;
+      this.logger.error(`verifyEnrollmentTransaction(${txHash}) failed: ${err.message}`);
       throw error;
     }
   }

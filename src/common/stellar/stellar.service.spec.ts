@@ -54,7 +54,7 @@ describe('StellarService.onModuleInit', () => {
 
   it.each([
     [{ STELLAR_NETWORK: 'typo', STELLAR_RPC_URL: 'https://rpc.example.com', HAMPLARD_CONTRACT_ID: 'CONTRACT' }, /Invalid STELLAR_NETWORK/],
-    [{ STELLAR_NETWORK: 'testnet', HAMPLARD_CONTRACT_ID: 'CONTRACT' }, /STELLAR_RPC_URL is required/],
+    [{ STELLAR_NETWORK: 'testnet', HAMPLARD_CONTRACT_ID: 'CONTRACT' }, /At least one RPC URL is required/],
     [{ STELLAR_NETWORK: 'testnet', STELLAR_RPC_URL: 'https://rpc.example.com' }, /HAMPLARD_CONTRACT_ID is required/],
   ])('fails fast for invalid or missing configuration', async (config, error) => {
     const service = createService(config);
@@ -66,7 +66,8 @@ describe('StellarService.fetchContractEvents', () => {
   it('uses the last event paging token instead of startLedger for the next page', async () => {
     const service = new StellarService({} as any);
     const getEvents = jest.fn().mockResolvedValue({ latestLedger: 500, events: [] });
-    (service as any).rpcClient = { getEvents };
+    (service as any).rpcClients = [{ getEvents }];
+    (service as any).rpcHealth = new Map([['http://mock-rpc', { url: 'http://mock-rpc', healthy: true }]]);
     (service as any).contractId = 'CONTRACT';
 
     await service.fetchContractEvents(490);

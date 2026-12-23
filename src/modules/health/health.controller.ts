@@ -10,6 +10,7 @@ import { ApiTags, ApiOperation } from '@nestjs/swagger';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { EventsService } from '../events/events.service';
 import { VirusScanService } from '../uploads/virus-scan.service';
+import { StellarService } from '../../common/stellar/stellar.service';
 
 @ApiTags('health')
 @Controller('health')
@@ -20,6 +21,7 @@ export class HealthController {
     private readonly prisma: PrismaService,
     private readonly events: EventsService,
     private readonly virusScan: VirusScanService,
+    private readonly stellar: StellarService,
   ) {}
 
   @Get()
@@ -30,6 +32,7 @@ export class HealthController {
       () => this.prismaHealth.pingCheck('database', this.prisma),
       () => this.eventPollerCheckpointIndicator(),
       () => this.virusScannerIndicator(),
+      () => this.stellarRpcIndicator(),
     ]);
   }
 
@@ -79,5 +82,40 @@ export class HealthController {
     }
 
     return result;
+  }
+
+  /**
+   * Probes all configured Stellar RPC endpoints and reports their status.
+   * The aggregate health check passes even when some (but not all) endpoints
+   * are down, since failover handles the degraded state. All endpoints down
+   * raises a 503 so the readiness probe pulls the pod out of rotation.
+   */
+  private async stellarRpcIndicator(): Promise<HealthIndicatorResult> {
+    const { allHealthy, endpoints } = await this.stellar.probeAllEndpoints();
+
+    const result: HealthIndicatorResult = {
+      stellar_rpc: {
+        status: endpoints.some((e) => e.healthy) ? 'up' : 'down',
+        allHealthy,
+        endpoints: endpoints.map((e) => ({
+          url: e.url,
+          healthy: e.healthy,
+          latencyMs: e.latencyMs,
+          lastError: e.lastError,
+        })),
+      },
+    };
+
+    if (!endpoints.some((e) => e.healthy)) {
+      throw new HealthCheckError('All Stellar RPC endpoints are unavailable', result);
+    }
+
+    return result;
+  }
+
+  @Get('rpc')
+  @ApiOperation({ summary: 'Stellar RPC endpoint health (last probe result)' })
+  rpcHealth() {
+    return this.stellar.getRpcHealthStatus();
   }
 }
