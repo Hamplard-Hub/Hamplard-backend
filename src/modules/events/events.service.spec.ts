@@ -670,6 +670,7 @@ describe('EventsService — Soroban ScVal event decoding (Issue #226)', () => {
       value: xdr.ScVal.scvString('COURSE-1'),
       expected: 'COURSE-1',
       decoded: { courseId: 'COURSE-1' },
+      decoded: { courseId: 'COURSE-1', instructorAddress: null, price: null },
     },
     {
       eventName: 'course_approved',
@@ -702,6 +703,13 @@ describe('EventsService — Soroban ScVal event decoding (Issue #226)', () => {
       ),
       expected: ['COURSE-1', studentAddress, largeAmount.toString()],
       decoded: { courseId: 'COURSE-1', student: studentAddress, amountPaid: largeAmount.toString() },
+      decoded: {
+        courseId: 'COURSE-1',
+        studentAddress,
+        amountPaid: largeAmount.toString(),
+        platformFee: null,
+        riskFee: null,
+      },
     },
     {
       eventName: 'course_completed',
@@ -712,6 +720,7 @@ describe('EventsService — Soroban ScVal event decoding (Issue #226)', () => {
       ),
       expected: ['COURSE-1', studentAddress],
       decoded: { courseId: 'COURSE-1', student: studentAddress },
+      decoded: { courseId: 'COURSE-1', studentAddress },
     },
     {
       eventName: 'certificate_issued',
@@ -723,6 +732,7 @@ describe('EventsService — Soroban ScVal event decoding (Issue #226)', () => {
       ),
       expected: ['CERT-1', studentAddress, 'COURSE-1'],
       decoded: { certificateId: 'CERT-1', student: studentAddress, courseId: 'COURSE-1' },
+      decoded: { certificateId: 'CERT-1', studentAddress, courseId: 'COURSE-1' },
     },
     {
       eventName: 'certificate_revoked',
@@ -730,6 +740,7 @@ describe('EventsService — Soroban ScVal event decoding (Issue #226)', () => {
       value: xdr.ScVal.scvString('CERT-1'),
       expected: 'CERT-1',
       decoded: { certificateId: 'CERT-1' },
+      decoded: { certificateId: 'CERT-1', reason: null },
     },
   ];
 
@@ -785,5 +796,86 @@ describe('EventsService — Soroban ScVal event decoding (Issue #226)', () => {
         data: expect.objectContaining({ processed: true }),
       }),
     );
+  });
+});
+
+describe('EventsService — unknown / undecodable events (Issue #597)', () => {
+  const buildService = () => {
+    const prisma = {
+      chainEvent: {
+        create: jest.fn().mockResolvedValue({ id: 'row-1' }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+    };
+    const courses = { pauseCourse: jest.fn() };
+    const service = new EventsService(
+      prisma as any,
+      {} as any,
+      { notifyUser: jest.fn() } as any,
+      courses as any,
+      { get: jest.fn() } as any,
+      buildMockScheduler() as any,
+    );
+    return { service, prisma, courses };
+  };
+
+  it('counts an unknown event and dead-letters it instead of marking it processed', async () => {
+    const { service, prisma } = buildService();
+
+    await (service as any).processEvent({
+      ledger: 101,
+      topic: [xdr.ScVal.scvSymbol('brand_new_event')],
+      value: xdr.ScVal.scvString('X'),
+    });
+
+    expect(prisma.chainEvent.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'row-1' },
+        data: expect.objectContaining({
+          processed: false,
+          attemptCount: MAX_HANDLER_ATTEMPTS,
+          retryAt: null,
+        }),
+      }),
+    );
+    expect(service.getDecodingStats()).toEqual({
+      unknownEvents: 1,
+      decodeFailures: 0,
+      byEvent: { brand_new_event: { unknown: 1, failed: 0 } },
+    });
+  });
+
+  it('counts a payload that matches no supported version and does not run the handler', async () => {
+    const { service, prisma, courses } = buildService();
+
+    await (service as any).processEvent({
+      ledger: 101,
+      topic: [xdr.ScVal.scvSymbol('course_paused')],
+      value: nativeToScVal({ course_id: 'C-1', version: 9 }),
+    });
+
+    expect(courses.pauseCourse).not.toHaveBeenCalled();
+    expect(prisma.chainEvent.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          processed: false,
+          attemptCount: MAX_HANDLER_ATTEMPTS,
+          handlerError: expect.stringContaining('unsupported payload version 9'),
+        }),
+      }),
+    );
+    expect(service.getDecodingStats().decodeFailures).toBe(1);
+  });
+
+  it('dispatches a v2 struct payload to the same handler', async () => {
+    const { service, courses } = buildService();
+
+    await (service as any).processEvent({
+      ledger: 101,
+      topic: [xdr.ScVal.scvSymbol('course_paused')],
+      value: nativeToScVal({ course_id: 'C-1' }),
+    });
+
+    expect(courses.pauseCourse).toHaveBeenCalledWith('C-1');
   });
 });

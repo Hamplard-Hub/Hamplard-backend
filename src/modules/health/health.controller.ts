@@ -99,6 +99,8 @@ export class HealthController {
         resumedFromCheckpoint: status.resumedFromCheckpoint,
         consecutiveWriteFailures: status.consecutiveWriteFailures,
         lastWriteError: status.lastWriteError,
+        unknownEvents: status.decoding?.unknownEvents ?? 0,
+        eventDecodeFailures: status.decoding?.decodeFailures ?? 0,
       },
     };
   }

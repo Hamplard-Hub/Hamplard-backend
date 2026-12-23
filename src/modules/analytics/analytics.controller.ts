@@ -24,6 +24,7 @@ import { Roles, RolesGuard } from '../../common/guards/roles.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { AnalyticsService } from './analytics.service';
 import { ApiCursorPaginatedResponse } from '../../common/dto/cursor-pagination.dto';
+import { ApiCursorPaginatedResponse, isCursorRequest } from '../../common/dto/cursor-pagination.dto';
 import {
   BatchTrackAnalyticsEventsDto,
   QueryAnalyticsEventsDto,
@@ -91,6 +92,9 @@ export class AnalyticsController {
   @ApiOperation({ summary: 'Query raw analytics events (admin only, cursor-paginated)' })
   @ApiCursorPaginatedResponse()
   queryRawEvents(@Query() query: QueryAnalyticsEventsDto) {
+    if (isCursorRequest(query)) {
+      return this.analyticsService.queryRawEventsCursor(query);
+    }
     return this.analyticsService.queryRawEvents(query);
   }
 

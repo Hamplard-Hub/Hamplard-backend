@@ -67,7 +67,7 @@ jobs:
       DATABASE_URL: postgresql://hamplard:password@localhost:5432/hamplard_db
       SHADOW_DATABASE_URL: postgresql://hamplard:password@localhost:5432/hamplard_shadow
 
-    # Disposable database that Prisma resets and replays prisma/migrations into.
+    # Disposable database that Prisma resets and replays prisma/schema/migrations into.
     services:
       postgres:
         image: postgres:15-alpine
@@ -96,19 +96,19 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Check schema.prisma matches prisma/migrations
+      - name: Check prisma/schema matches prisma/schema/migrations
         run: |
           set +e
           npx prisma migrate diff \
-            --from-migrations prisma/migrations \
-            --to-schema-datamodel prisma/schema.prisma \
+            --from-migrations prisma/schema/migrations \
+            --to-schema-datamodel prisma/schema \
             --shadow-database-url "$SHADOW_DATABASE_URL" \
             --script \
             --exit-code > drift.sql
           status=$?
           set -e
           if [ "$status" -eq 2 ]; then
-            echo "::error file=prisma/schema.prisma::schema.prisma has changes that no migration creates. Run \`npx prisma migrate dev --name <change>\` and commit the generated migration."
+            echo "::error file=prisma/schema::prisma/schema has changes that no migration creates. Run \`npx prisma migrate dev --name <change>\` and commit the generated migration."
             cat drift.sql
             { echo '### Prisma migration drift'; echo; echo 'SQL a new migration needs to contain:'; echo; echo '```sql'; cat drift.sql; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi

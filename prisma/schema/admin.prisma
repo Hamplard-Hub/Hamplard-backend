@@ -1,0 +1,260 @@
+// prisma/schema/admin.prisma
+// Admin — audit log, analytics, backups/restores, feature flags, cron monitor and CDN/upload housekeeping
+
+// ============================================================
+// ENUMS
+// ============================================================
+
+enum AuditAction {
+  // User management
+  USER_BANNED
+  USER_UNBANNED
+  USER_SUSPENDED
+  USER_UNSUSPENDED
+  USER_ROLE_CHANGED
+
+  // Course lifecycle
+  COURSE_APPROVED
+  COURSE_REJECTED
+  COURSE_PAUSED
+  COURSE_ARCHIVED
+  COURSE_PLATFORM_FEE_CHANGED
+
+  // KYC
+  KYC_APPROVED
+  KYC_REJECTED
+  KYC_REVOKED
+
+  // Disputes
+  DISPUTE_RESOLVED
+  DISPUTE_REJECTED
+  DISPUTE_CLOSED
+
+  // Refunds
+  REFUND_APPROVED
+  REFUND_REJECTED
+  REFUND_PROCESSED
+
+  // Payouts
+  PAYOUT_CREATED
+  PAYOUT_PROCESSED
+  PAYOUT_SCHEDULED
+  PAYOUT_STATUS_CHANGED
+
+  // Coupons
+  COUPON_CREATED
+  COUPON_UPDATED
+  COUPON_DEACTIVATED
+
+  // Moderation flags (consolidated abuse reports, issue #459)
+  REPORT_RESOLVED
+  REPORT_DISMISSED
+
+  // Admin impersonation
+  IMPERSONATION_STARTED
+  IMPERSONATION_ENDED
+
+  // Tags
+  TAG_CREATED
+  TAG_UPDATED
+  TAG_DELETED
+  TAG_MERGED
+
+  // Certificates
+  CERTIFICATE_ISSUED
+  CERTIFICATE_REVOKED
+  CERTIFICATE_TX_HASH_UPDATED
+
+  // Generic admin note
+  ADMIN_MANUAL_NOTE
+}
+
+enum AuditTargetType {
+  USER
+  COURSE
+  KYC_SUBMISSION
+  DISPUTE
+  REFUND
+  PAYOUT
+  COUPON
+  ABUSE_REPORT
+  MODERATION_FLAG
+  TAG
+  CERTIFICATE
+}
+
+model AdminAuditLog {
+  id         String          @id @default(uuid())
+  actorId    String          // The admin who performed the action
+  action     AuditAction
+  targetType AuditTargetType
+  targetId   String          // ID of the entity acted upon
+  metadata   Json?           // Extra context: old/new values, notes, etc.
+  ipAddress  String?         // Request IP for compliance tracing
+  createdAt  DateTime        @default(now()) // Intentionally no updatedAt — entries are immutable
+
+  // Relations
+  actor User @relation("AuditLogActor", fields: [actorId], references: [id], onDelete: Restrict)
+
+  @@index([actorId])
+  @@index([action])
+  @@index([targetType, targetId])
+  @@index([createdAt])
+  @@map("admin_audit_logs")
+}
+
+model AnalyticsEvent {
+  id         String   @id @default(uuid())
+  eventType  String
+  userId     String?
+  sessionId  String?
+  path       String?
+  properties Json?
+  userAgent  String?
+  ipAddress  String?
+  occurredAt DateTime @default(now())
+  createdAt  DateTime @default(now())
+
+  @@index([eventType])
+  @@index([userId])
+  @@index([occurredAt])
+  @@index([eventType, occurredAt])
+  @@index([sessionId, occurredAt])
+  @@map("analytics_events")
+}
+
+enum CourseRestoreStatus {
+  PENDING
+  SCHEDULED
+  IN_PROGRESS
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+model CourseRestoreJob {
+  id              String              @id @default(uuid())
+  requestedBy     String
+  status          CourseRestoreStatus @default(PENDING)
+  progressPercent Int                 @default(0)
+  totalSteps      Int                 @default(0)
+  completedSteps  Int                 @default(0)
+  scheduledFor    DateTime?
+  startedAt       DateTime?
+  completedAt     DateTime?
+  backupPayload   Json
+  validationErrors Json?
+  summary         Json?
+  errorMessage    String?
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  requester User @relation("CourseRestoreRequester", fields: [requestedBy], references: [id], onDelete: Restrict)
+
+  @@index([status])
+  @@index([scheduledFor])
+  @@index([requestedBy])
+  @@map("course_restore_jobs")
+}
+
+enum CourseBackupStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+model CourseBackup {
+  id               String             @id @default(uuid())
+  courseId         String
+  version          Int                @default(1)
+  status           CourseBackupStatus @default(PENDING)
+  isAutomatic      Boolean            @default(false)
+  requestedBy      String?            // user ID who requested the backup (null if automatic/scheduled)
+  payload          Json?              // the exported course structure and content
+  fileSizeBytes    Int?
+  checksum         String?            // SHA256 checksum of payload for integrity
+  isComplete       Boolean            @default(true)
+  validationReport Json?              // validation report on completeness and structure
+  errorMessage     String?
+  downloadCount    Int                @default(0)
+  lastDownloadedAt DateTime?
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+
+  course           Course             @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  requester        User?              @relation("CourseBackupRequester", fields: [requestedBy], references: [id], onDelete: SetNull)
+
+  @@unique([courseId, version])
+  @@index([courseId])
+  @@index([status])
+  @@index([requestedBy])
+  @@index([createdAt])
+  @@map("course_backups")
+}
+
+model FeatureFlag {
+  id             String   @id @default(uuid())
+  key            String   @unique
+  description    String?
+  enabled        Boolean  @default(false)
+  rolloutPercent Int      @default(100)
+  allowedRoles   String[] @default([])
+  allowedUserIds String[] @default([])
+  metadata       Json?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@map("feature_flags")
+}
+
+enum CronJobStatus {
+  RUNNING
+  SUCCESS
+  FAILED
+  SKIPPED
+}
+
+model CronJobRun {
+  id         String        @id @default(uuid())
+  jobName    String
+  status     CronJobStatus @default(RUNNING)
+  startedAt  DateTime      @default(now())
+  finishedAt DateTime?
+  durationMs Int?
+  message    String?
+  error      String?
+  metadata   Json?
+
+  @@index([jobName])
+  @@index([startedAt])
+  @@index([status])
+  @@map("cron_job_runs")
+}
+
+model CdnInvalidationRequest {
+  id          String    @id @default(uuid())
+  paths       String    // JSON stringified array of paths
+  status      String    @default("pending") // pending | completed | failed
+  requestedAt DateTime  @default(now())
+  completedAt DateTime?
+  error       String?
+
+  @@index([status])
+  @@index([requestedAt])
+  @@map("cdn_invalidation_requests")
+}
+
+model FileScanResult {
+  id          String    @id @default(uuid())
+  fileId      String    @unique
+  status      String    @default("pending") // pending | scanning | clean | infected | error
+  startedAt   DateTime  @default(now())
+  completedAt DateTime?
+  details     String?
+  attempts    Int       @default(1)
+
+  @@index([fileId])
+  @@index([status])
+  @@map("file_scan_results")
+}

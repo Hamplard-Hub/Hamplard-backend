@@ -58,6 +58,9 @@ interface CourseView {
 }
 
 
+/** Wishlist entries notified per batch on a price drop (issue #592). */
+const PRICE_DROP_NOTIFY_BATCH_SIZE = 500;
+
 @Injectable()
 export class CoursesService {
   private readonly logger = new Logger(CoursesService.name);
@@ -940,6 +943,9 @@ export class CoursesService {
    */
   async getPrerequisites(courseId: string) {
     await this.findOne(courseId);
+    // Prerequisites are set through PUT /courses/:id/prerequisites, whose DTO
+    // caps the list; scoped to a single course.
+    // eslint-disable-next-line no-restricted-syntax -- bounded: one course's prerequisite list
     const rows = await this.prisma.coursePrerequisite.findMany({
       where: { courseId },
       orderBy: { prerequisiteId: 'asc' },

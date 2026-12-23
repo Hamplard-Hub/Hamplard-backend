@@ -16,7 +16,7 @@ describeDb('lesson_resources backfill migration (#499)', () => {
   const sql = fs.readFileSync(
     path.join(
       __dirname,
-      '../../../prisma/migrations/20261218000200_add_lesson_resources/migration.sql',
+      '../../../prisma/schema/migrations/20261218000200_add_lesson_resources/migration.sql',
     ),
     'utf8',
   );

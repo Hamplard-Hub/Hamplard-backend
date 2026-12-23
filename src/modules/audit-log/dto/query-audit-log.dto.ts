@@ -2,6 +2,7 @@ import { ApiPropertyOptional } from '@nestjs/swagger';
 import { IsEnum, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 import { Type } from 'class-transformer';
 import { AuditAction, AuditTargetType } from '@prisma/client';
+import { CursorField } from '../../../common/dto/cursor-pagination.dto';
 
 export class QueryAuditLogDto {
   @IsOptional()
@@ -43,4 +44,7 @@ export class QueryAuditLogDto {
   @Min(1)
   @Max(100)
   limit?: number;
+
+  @CursorField()
+  cursor?: string;
 }

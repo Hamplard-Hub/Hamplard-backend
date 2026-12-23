@@ -14,6 +14,9 @@ import { MergeTagsDto } from './dto/merge-tags.dto';
 import { AttachTagDto } from './dto/attach-tag.dto';
 import { QueryTagsDto } from './dto/query-tags.dto';
 
+/** Tags returned for one course, most used first (issue #592). */
+const MAX_TAGS_PER_COURSE_LISTED = 100;
+
 @Injectable()
 export class TagsService {
   private readonly logger = new Logger(TagsService.name);
@@ -257,7 +260,9 @@ export class TagsService {
     // 2. Move course associations in a single transaction
     await this.prisma.$transaction(async (tx) => {
       for (const sourceId of sourceTagIds) {
-        // Fetch all course links from this source tag
+        // Fetch all course links from this source tag — a merge must move
+        // every link, inside the transaction.
+        // eslint-disable-next-line no-restricted-syntax -- bounded: admin tag merge must move every link of the source tag
         const sourceLinks = await tx.courseTag.findMany({
           where: { tagId: sourceId },
           select: { courseId: true },
@@ -391,6 +396,7 @@ export class TagsService {
       where: { courseId },
       include: { tag: true },
       orderBy: { tag: { usageCount: 'desc' } },
+      take: MAX_TAGS_PER_COURSE_LISTED,
     });
 
     return links.map((l) => l.tag);

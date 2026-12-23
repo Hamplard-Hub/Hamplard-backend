@@ -67,6 +67,23 @@ module.exports = {
     'no-empty-pattern': 'warn',
     'no-self-assign': 'warn',
     'prefer-const': 'warn',
+
+    // Issue #592: every Prisma `findMany` must be bounded with `take` (or
+    // paginated). A call that genuinely needs every row — a transaction over
+    // one record's children, a small admin config table, a report aggregate —
+    // must say why on the line above:
+    //   // eslint-disable-next-line no-restricted-syntax -- bounded: <reason>
+    // Reported as a warning while the remaining legacy call sites are audited.
+    'no-restricted-syntax': [
+      'warn',
+      {
+        selector:
+          "CallExpression[callee.property.name='findMany']:not(:has(> ObjectExpression > Property[key.name='take']))",
+        message:
+          'Unbounded findMany: add `take` (or cursor/offset pagination), or justify it with ' +
+          '`// eslint-disable-next-line no-restricted-syntax -- bounded: <reason>` (issue #592).',
+      },
+    ],
   },
   overrides: [
     {
@@ -76,6 +93,21 @@ module.exports = {
       excludedFiles: ['src/modules/auth/**/*.spec.ts', 'src/modules/auth/**/*.integration.spec.ts'],
       rules: {
         '@typescript-eslint/no-explicit-any': 'error',
+      },
+    },
+  ],
+  overrides: [
+    {
+      // Tests, one-off scripts and admin bulk exports may read whole tables.
+      files: [
+        '**/*.spec.ts',
+        'test/**/*.ts',
+        'src/scripts/**/*.ts',
+        'src/modules/privacy/data-export.service.ts',
+        'src/modules/backups/backups.service.ts',
+      ],
+      rules: {
+        'no-restricted-syntax': 'off',
       },
     },
   ],

@@ -34,6 +34,9 @@ export interface CronRunHandle {
  *     await run.fail(err);
  *   }
  */
+/** Stale RUNNING rows handled per lookup; the rest are caught on the next sweep (issue #592). */
+const MAX_STALE_RUNS = 500;
+
 @Injectable()
 export class CronMonitorService {
   private readonly logger = new Logger(CronMonitorService.name);
@@ -298,6 +301,7 @@ export class CronMonitorService {
       orderBy: { startedAt: 'asc' },
       // Cleanup runs every few minutes, so a backlog drains over a few ticks.
       take: STALE_RUNS_BATCH_SIZE,
+      take: MAX_STALE_RUNS,
     });
   }
 

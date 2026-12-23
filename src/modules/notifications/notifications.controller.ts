@@ -6,6 +6,7 @@ import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { QueryNotificationsDto } from './dto/query-notifications.dto';
 import { ApiCursorPaginatedResponse } from '../../common/dto/cursor-pagination.dto';
+import { ApiCursorPaginatedResponse, isCursorRequest } from '../../common/dto/cursor-pagination.dto';
 import { UpdateNotificationPreferenceDto } from './dto/update-notification-preference.dto';
 
 @ApiTags('notifications')

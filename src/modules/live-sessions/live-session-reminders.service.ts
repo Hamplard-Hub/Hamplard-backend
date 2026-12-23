@@ -6,6 +6,9 @@ import { CronMonitorService } from '../cron-monitor/cron-monitor.service';
 import { DistributedLockService } from '../../common/scheduling/distributed-lock.service';
 import { LiveSessionStatus, NotificationType } from '@prisma/client';
 
+/** Sessions reminded per cron run; the rest are handled by the next run (issue #592). */
+const REMINDER_BATCH_SIZE = 50;
+
 @Injectable()
 export class LiveSessionRemindersService {
   private readonly logger = new Logger(LiveSessionRemindersService.name);

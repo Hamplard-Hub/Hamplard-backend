@@ -3,9 +3,10 @@ import {
   Injectable,
   Logger,
 } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { AnalyticsEvent, Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { paginateByCursor, withCursorWhere } from '../../common/dto/cursor-pagination.dto';
+import { CursorPage, cursorPaginate } from '../../common/dto/cursor-pagination.dto';
 import {
   ANALYTICS_EVENT_TYPES,
   BatchTrackAnalyticsEventsDto,
@@ -119,15 +120,7 @@ export class AnalyticsService {
    */
   async queryRawEvents(query: QueryAnalyticsEventsDto) {
 
-    const where: Prisma.AnalyticsEventWhereInput = {};
-    if (query.eventType) where.eventType = query.eventType;
-    if (query.userId) where.userId = query.userId;
-    if (query.sessionId) where.sessionId = query.sessionId;
-    if (query.from || query.to) {
-      where.occurredAt = {};
-      if (query.from) where.occurredAt.gte = new Date(query.from);
-      if (query.to) where.occurredAt.lte = new Date(query.to);
-    }
+    const where = this.buildRawEventsWhere(query);
 
     // Keyset pagination over (occurredAt, id) — Issue #593. The events table
     // is large enough that OFFSET + COUNT(*) per page was the slow part.
@@ -145,6 +138,38 @@ export class AnalyticsService {
           where: withCursorWhere(where, args.where),
         }),
     );
+  }
+
+  /**
+   * Cursor-paginated raw events (issue #593): newest `occurredAt` first,
+   * keyed on `(occurredAt, id)` so paging deep into the table stays fast.
+   */
+  async queryRawEventsCursor(query: QueryAnalyticsEventsDto): Promise<CursorPage<AnalyticsEvent>> {
+    const where = this.buildRawEventsWhere(query);
+
+    return cursorPaginate(
+      query,
+      { sortField: 'occurredAt', defaultLimit: 50, maxLimit: 200 },
+      ({ where: keyset, orderBy, take }) =>
+        this.prisma.analyticsEvent.findMany({
+          where: { AND: [where, keyset as Prisma.AnalyticsEventWhereInput] },
+          orderBy: orderBy as Prisma.AnalyticsEventOrderByWithRelationInput[],
+          take,
+        }),
+    );
+  }
+
+  private buildRawEventsWhere(query: QueryAnalyticsEventsDto): Prisma.AnalyticsEventWhereInput {
+    const where: Prisma.AnalyticsEventWhereInput = {};
+    if (query.eventType) where.eventType = query.eventType;
+    if (query.userId) where.userId = query.userId;
+    if (query.sessionId) where.sessionId = query.sessionId;
+    if (query.from || query.to) {
+      where.occurredAt = {};
+      if (query.from) where.occurredAt.gte = new Date(query.from);
+      if (query.to) where.occurredAt.lte = new Date(query.to);
+    }
+    return where;
   }
 
   /**

@@ -54,6 +54,9 @@ export interface QuizAttemptResult {
   submittedAt: string;
 }
 
+/** Most recent attempts returned in a student's quiz history (issue #592). */
+const MAX_ATTEMPT_HISTORY = 100;
+
 @Injectable()
 export class QuizAttemptsService {
   private readonly logger = new Logger(QuizAttemptsService.name);
@@ -227,6 +230,9 @@ export class QuizAttemptsService {
   ): Promise<QuizAttemptResult> {
     const { lesson, priorAttempts } = await this.assertCanAttempt(lessonId, userId);
 
+    // Grading needs the lesson's whole question bank; it is authored per
+    // lesson and scoped to one lesson id.
+    // eslint-disable-next-line no-restricted-syntax -- bounded: one lesson's question bank, all needed for grading
     const questions = await this.prisma.quizQuestion.findMany({
       where: { lessonId },
       orderBy: { position: 'asc' },
@@ -340,6 +346,7 @@ export class QuizAttemptsService {
       this.prisma.quizAttempt.findMany({
         where: { studentId, lessonId },
         orderBy: { attemptedAt: 'desc' },
+        take: MAX_ATTEMPT_HISTORY,
       }),
     ]);
 

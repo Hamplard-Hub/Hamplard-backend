@@ -66,6 +66,17 @@ export interface CheckpointStatus {
   lastWriteError: string | null;
   /** true when the last checkpoint write succeeded. */
   healthy: boolean;
+  /** Contract events that could not be dispatched since boot (issue #597). */
+  decoding: EventDecodingStats;
+}
+
+export interface EventDecodingStats {
+  /** Events whose name has no decoder. */
+  unknownEvents: number;
+  /** Known events whose payload did not match any supported version. */
+  decodeFailures: number;
+  /** Per event name: `{ unknown, failed }` counts. */
+  byEvent: Record<string, { unknown: number; failed: number }>;
 }
 
 /** Counters for events the decoders could not handle (Issue #597). */
@@ -98,6 +109,11 @@ export interface EventDecodingStats {
  * events are counted, alerted (log + Sentry) and dead-lettered rather than
  * skipped; see getDecodingStats() / GET /events/decoding-stats.
  *
+ * Payloads are decoded by the versioned per-event decoders in
+ * `contract-event-decoders.ts` (issue #597). Unknown events and payloads that
+ * match no supported version are counted (see `decoding` on
+ * GET /health/checkpoint), alerted via logs + Sentry and dead-lettered.
+ *
  * The event cursor is persisted after each event. Once all available pages are
  * drained, the checkpoint moves to the next ledger and clears the cursor.
  */
@@ -129,6 +145,11 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
   private readonly decodeFailureCounts = new Map<string, number>();
   private lastDecodeFailureAt: Date | null = null;
   private lastDecodeFailure: string | null = null;
+
+  // Unknown / undecodable event counters (issue #597).
+  private unknownEventCount = 0;
+  private decodeFailureCount = 0;
+  private readonly decodeIssuesByEvent = new Map<string, { unknown: number; failed: number }>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -442,6 +463,18 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
       consecutiveWriteFailures: this.consecutiveWriteFailures,
       lastWriteError: this.lastWriteError,
       healthy: this.consecutiveWriteFailures === 0,
+      decoding: this.getDecodingStats(),
+    };
+  }
+
+  /** Unknown / undecodable contract event counts since boot (issue #597). */
+  getDecodingStats(): EventDecodingStats {
+    return {
+      unknownEvents: this.unknownEventCount,
+      decodeFailures: this.decodeFailureCount,
+      byEvent: Object.fromEntries(
+        [...this.decodeIssuesByEvent.entries()].map(([name, counts]) => [name, { ...counts }]),
+      ),
     };
   }
 
@@ -482,6 +515,10 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
     eventVersion: number | null = null,
   ) {
     let decoded: DecodedContractEvent<any>;
+    // Issue #597: decode through the versioned per-event decoder. Unknown or
+    // undecodable events are counted, alerted and dead-lettered instead of
+    // being skipped, so they can be replayed once a decoder supports them.
+    let decoded: DecodedContractEvent;
     try {
       // Events added for arbitration (#634), waitlists (#635), co-instructors
       // (#636) and capacity refresh (#637) have no versioned decoder yet; their
@@ -577,6 +614,45 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
       lastFailureAt: this.lastDecodeFailureAt,
       lastFailure: this.lastDecodeFailure,
     };
+  }
+
+  /**
+   * Count and alert on an event that has no decoder or whose payload does not
+   * match a supported version, and dead-letter it straight away: retrying
+   * cannot succeed until a decoder for its shape ships, after which it can be
+   * replayed through POST /events/:id/retry.
+   */
+  private async recordUndecodableEvent(
+    id: string,
+    eventName: string,
+    error: UnknownContractEventError | ContractEventDecodeError,
+  ) {
+    const unknown = error instanceof UnknownContractEventError;
+    const counts = this.decodeIssuesByEvent.get(eventName) ?? { unknown: 0, failed: 0 };
+    if (unknown) {
+      this.unknownEventCount += 1;
+      counts.unknown += 1;
+    } else {
+      this.decodeFailureCount += 1;
+      counts.failed += 1;
+    }
+    this.decodeIssuesByEvent.set(eventName, counts);
+
+    this.logger.error(
+      `${unknown ? 'Unknown contract event' : 'Contract event decoding failed'} ` +
+        `(${eventName}, chain event ${id}): ${error.message}`,
+    );
+    Sentry.captureMessage(error.message, {
+      level: 'error',
+      tags: {
+        component: 'stellar-event-poller',
+        reason: unknown ? 'unknown_event' : 'decode_failure',
+        eventName,
+      },
+      extra: { chainEventId: id },
+    });
+
+    await this.recordHandlerFailure(id, error.message, MAX_HANDLER_ATTEMPTS);
   }
 
   async retryFailedEvents() {
@@ -1295,27 +1371,11 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
   }
 
   private decodeScVal(value: any): any {
-    return value instanceof xdr.ScVal ? scValToNative(value) : value;
+    return decodeScVal(value);
   }
 
   private normalizePayload(value: any): any {
-    if (value instanceof Address) return value.toString();
-    if (typeof value === 'bigint') return value.toString();
-    if (Array.isArray(value)) return value.map((item) => this.normalizePayload(item));
-    if (value instanceof Map) {
-      return Object.fromEntries(
-        [...value.entries()].map(([key, item]) => [
-          this.normalizePayload(key),
-          this.normalizePayload(item),
-        ]),
-      );
-    }
-    if (value && typeof value === 'object') {
-      return Object.fromEntries(
-        Object.entries(value).map(([key, item]) => [key, this.normalizePayload(item)]),
-      );
-    }
-    return value;
+    return normalizeEventPayload(value);
   }
 
   /**
@@ -1367,6 +1427,21 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
         error instanceof Error ? error.stack : String(error),
       );
       throw error;
+    }
+  }
+
+  /**
+   * Course the event refers to, read through its decoder so struct (v2)
+   * payloads are indexed too. Undecodable events are still stored — without a
+   * course link — and are alerted on when their handler runs.
+   */
+  private extractCourseId(eventName: string, payload: any): string | null {
+    try {
+      const { data } = decodeContractEvent(eventName, payload);
+      const courseId = (data as { courseId?: unknown }).courseId;
+      return typeof courseId === 'string' ? courseId : null;
+    } catch {
+      return null;
     }
   }
 

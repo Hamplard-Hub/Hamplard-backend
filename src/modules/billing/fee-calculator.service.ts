@@ -55,6 +55,7 @@ export class FeeCalculatorService {
     if (this.taxRateCache && Date.now() - this.taxRateCache.loadedAt < TAX_RATE_CACHE_TTL_MS) {
       return this.taxRateCache.rates;
     }
+    // eslint-disable-next-line no-restricted-syntax -- bounded: admin-managed config table, one row per tax region
     const rows = await this.prisma.taxRate.findMany({ where: { isActive: true } });
     const rates = new Map(rows.map((r) => [r.region, Number(r.ratePercent)]));
     this.taxRateCache = { rates, loadedAt: Date.now() };
@@ -83,6 +84,7 @@ export class FeeCalculatorService {
   }
 
   listTaxRates() {
+    // eslint-disable-next-line no-restricted-syntax -- bounded: admin-managed config table, one row per tax region
     return this.prisma.taxRate.findMany({ orderBy: { region: 'asc' } });
   }
 

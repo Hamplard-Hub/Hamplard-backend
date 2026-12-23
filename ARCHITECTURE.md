@@ -92,7 +92,7 @@ src/common/prisma/
   └── prisma.service.ts    // Database connection pool
 ```
 
-**Prisma Schema** (`prisma/schema.prisma`):
+**Prisma Schema** (`prisma/schema/*.prisma`, split by domain):
 - 50+ models covering courses, enrollments, certificates, etc.
 - Complex relationships with cascading deletes
 - Full-text search integration with MeiliSearch

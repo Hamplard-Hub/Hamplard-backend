@@ -6,6 +6,7 @@ import { Roles, RolesGuard } from '../../common/guards/roles.guard';
 import { AuditLogService } from './audit-log.service';
 import { QueryAuditLogDto } from './dto/query-audit-log.dto';
 import { ApiCursorPaginatedResponse } from '../../common/dto/cursor-pagination.dto';
+import { ApiCursorPaginatedResponse, isCursorRequest } from '../../common/dto/cursor-pagination.dto';
 
 @ApiTags('audit-log')
 @ApiBearerAuth()
@@ -19,6 +20,9 @@ export class AuditLogController {
   @ApiOperation({ summary: 'Get cursor-paginated and filtered admin audit logs' })
   @ApiCursorPaginatedResponse()
   findAll(@Query() query: QueryAuditLogDto) {
+    if (isCursorRequest(query)) {
+      return this.auditLogService.findAllCursor(query);
+    }
     return this.auditLogService.findAll(query);
   }
 

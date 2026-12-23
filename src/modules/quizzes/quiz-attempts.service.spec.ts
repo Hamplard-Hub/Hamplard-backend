@@ -347,6 +347,7 @@ describe('QuizAttemptsService', () => {
       expect(mockPrisma.quizAttempt.findMany).toHaveBeenCalledWith({
         where: { studentId: 'student-1', lessonId: 'lesson-1' },
         orderBy: { attemptedAt: 'desc' },
+        take: 100,
       });
       expect(history).toEqual(rows);
     });

@@ -10,6 +10,9 @@ import { CreateSessionDto } from './dto/create-session.dto';
 import { UpdateSessionDto } from './dto/update-session.dto';
 import { EnrollmentStatus, LiveSessionStatus, UserRole } from '@prisma/client';
 
+/** Cap on scheduled sessions scanned when checking instructor overlap (issue #592). */
+const MAX_AVAILABILITY_CHECK_SESSIONS = 500;
+
 @Injectable()
 export class LiveSessionsService {
   private readonly logger = new Logger(LiveSessionsService.name);
@@ -338,6 +341,8 @@ export class LiveSessionsService {
           status: { not: EnrollmentStatus.REFUNDED },
         },
         select: { courseId: true },
+        // At most one enrollment per (student, course).
+        take: courseIdsNeedingEnrollment.length,
       });
       for (const enrollment of enrollments) enrolledCourseIds.add(enrollment.courseId);
     }
@@ -368,12 +373,17 @@ export class LiveSessionsService {
     end: Date,
     excludeSessionId?: string,
   ) {
+    // Only sessions that start before the new one ends can overlap it; the
+    // instructor's upcoming schedule is small, the cap guards runaway data.
     const existingSessions = await this.prisma.liveSession.findMany({
       where: {
         instructorAddress,
         status: { in: [LiveSessionStatus.SCHEDULED, LiveSessionStatus.RESCHEDULED] },
         id: excludeSessionId ? { not: excludeSessionId } : undefined,
+        scheduledAt: { lt: end },
       },
+      orderBy: { scheduledAt: 'desc' },
+      take: MAX_AVAILABILITY_CHECK_SESSIONS,
     });
 
     for (const session of existingSessions) {

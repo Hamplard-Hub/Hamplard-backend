@@ -9,4 +9,7 @@ export class QueryNotificationsDto extends CursorPaginationQueryDto {
   @ToOptionalBool()
   @IsBoolean()
   unreadOnly?: boolean;
+
+  @CursorField()
+  cursor?: string;
 }

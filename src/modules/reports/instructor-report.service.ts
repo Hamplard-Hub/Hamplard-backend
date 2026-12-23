@@ -61,6 +61,7 @@ export class InstructorReportService {
 
     const period = this.resolvePeriod(dto);
 
+    // eslint-disable-next-line no-restricted-syntax -- bounded: one instructor's own courses
     const courses = await this.prisma.course.findMany({
       where: { instructorAddress: instructor.stellarAddress ?? '__none__' },
       select: { id: true, status: true, platformFeePercent: true },
@@ -71,6 +72,7 @@ export class InstructorReportService {
     );
 
     const [enrollments, reviewAgg, platform] = await Promise.all([
+      // eslint-disable-next-line no-restricted-syntax -- bounded: report aggregate over one scope/period, needs every row
       this.prisma.enrollment.findMany({
         where: {
           courseId: { in: courseIds },

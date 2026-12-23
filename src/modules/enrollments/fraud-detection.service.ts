@@ -71,6 +71,9 @@ const RISK_PROFILE_RECENT_FLAGS = 50;
 // Service
 // ---------------------------------------------------------------------------
 
+/** Most recent flags listed in a student's risk profile (issue #592). */
+const MAX_PROFILE_FLAGS = 100;
+
 @Injectable()
 export class FraudDetectionService {
   private readonly logger = new Logger(FraudDetectionService.name);
@@ -310,6 +313,7 @@ export class FraudDetectionService {
         where: { studentId },
         orderBy: { createdAt: 'desc' },
         take: RISK_PROFILE_RECENT_FLAGS,
+        take: MAX_PROFILE_FLAGS,
         select: {
           id:        true,
           riskScore: true,
@@ -329,6 +333,13 @@ export class FraudDetectionService {
       }),
       this.prisma.enrollmentFraudFlag.count({
         where: { studentId, status: FraudFlagStatus.HELD },
+      }),
+      // Totals come from the database so they stay correct when the listed
+      // flags are capped (issue #592).
+      this.prisma.enrollmentFraudFlag.count({ where: { studentId } }),
+      this.prisma.enrollmentFraudFlag.aggregate({
+        where: { studentId },
+        _max: { riskScore: true },
       }),
     ]);
 

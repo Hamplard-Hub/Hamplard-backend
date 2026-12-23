@@ -7,6 +7,8 @@ import { DistributedLockService } from '../../common/scheduling/distributed-lock
 import { CreateAuditLogDto } from './dto/create-audit-log.dto';
 import { QueryAuditLogDto } from './dto/query-audit-log.dto';
 import { paginateByCursor, withCursorWhere } from '../../common/dto/cursor-pagination.dto';
+import { cursorPaginate } from '../../common/dto/cursor-pagination.dto';
+import { Prisma } from '@prisma/client';
 
 @Injectable()
 export class AuditLogService {
@@ -65,6 +67,42 @@ export class AuditLogService {
             },
           },
         }),
+    );
+  }
+
+  /**
+   * Cursor-paginated audit log (issue #593): newest first, keyed on
+   * `(createdAt, id)` so paging back through history never re-scans the
+   * rows already returned.
+   */
+  async findAllCursor(query: QueryAuditLogDto) {
+    const where: any = {};
+    if (query.actorId) where.actorId = query.actorId;
+    if (query.action) where.action = query.action;
+    if (query.targetType) where.targetType = query.targetType;
+    if (query.targetId) where.targetId = query.targetId;
+
+    if (query.from || query.to) {
+      where.createdAt = {};
+      if (query.from) where.createdAt.gte = new Date(query.from);
+      if (query.to) where.createdAt.lte = new Date(query.to);
+    }
+
+    return cursorPaginate(query, { sortField: 'createdAt' }, ({ where: keyset, orderBy, take }) =>
+      this.prisma.adminAuditLog.findMany({
+        where: { AND: [where, keyset as Prisma.AdminAuditLogWhereInput] },
+        orderBy: orderBy as Prisma.AdminAuditLogOrderByWithRelationInput[],
+        take,
+        include: {
+          actor: {
+            select: {
+              id: true,
+              name: true,
+              email: true,
+            },
+          },
+        },
+      }),
     );
   }
 
