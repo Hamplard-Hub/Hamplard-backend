@@ -56,4 +56,15 @@ module.exports = {
     'no-self-assign': 'warn',
     'prefer-const': 'warn',
   },
+  overrides: [
+    {
+      // Enforce strict `any` ban in the auth module (issue #601).
+      // Test files in this module are excluded so mocks can still use `any`.
+      files: ['src/modules/auth/**/*.ts'],
+      excludedFiles: ['src/modules/auth/**/*.spec.ts', 'src/modules/auth/**/*.integration.spec.ts'],
+      rules: {
+        '@typescript-eslint/no-explicit-any': 'error',
+      },
+    },
+  ],
 };

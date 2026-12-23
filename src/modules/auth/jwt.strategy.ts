@@ -5,6 +5,20 @@ import { ConfigService } from '@nestjs/config';
 import { AuthUserCacheService } from '../../common/auth-user/auth-user-cache.service';
 import { PrismaService } from '../../common/prisma/prisma.service';
 
+/** Shape of a decoded Hamplard access-token payload. */
+interface JwtPayload {
+  sub?: string;
+  jti?: string;
+  typ?: string;
+  stellarAddress?: string;
+  googleId?: string;
+  role?: string;
+  familyId?: string;
+  generation?: number;
+  exp?: number;
+  iat?: number;
+}
+
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
   constructor(
@@ -21,7 +35,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     });
   }
 
-  async validate(payload: any) {
+  async validate(payload: JwtPayload) {
     if (payload?.typ === 'refresh') {
       throw new UnauthorizedException('Refresh token cannot be used as an access token');
     }

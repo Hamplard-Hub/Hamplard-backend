@@ -117,7 +117,7 @@ export class SessionsService {
   }
 
   async revokeAllExceptCurrent(userId: string, currentJti?: string) {
-    const where: any = { userId, revokedAt: null };
+    const where: { userId: string; revokedAt: null; jti?: { not: string } } = { userId, revokedAt: null };
     if (currentJti) where.jti = { not: currentJti };
 
     // Find sessions to revoke along with their familyIds

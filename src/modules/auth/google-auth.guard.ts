@@ -1,7 +1,7 @@
 import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
 import { ExecutionContext } from '@nestjs/common';
-import { Response } from 'express';
+import { Request, Response } from 'express';
 import { GoogleAuthService } from './google-auth.service';
 
 @Injectable()
@@ -20,7 +20,7 @@ export class GoogleAuthGuard extends AuthGuard('google') {
     // Bail out before Passport runs: the 'google' strategy is not registered when disabled.
     this.googleAuth.assertEnabled();
 
-    const request = context.switchToHttp().getRequest();
+    const request = context.switchToHttp().getRequest<Request & { _googleOAuthState?: string }>();
 
     if (!request.path.endsWith('/callback')) {
       // --- Initiate leg: generate and store a state token ---
@@ -33,7 +33,7 @@ export class GoogleAuthGuard extends AuthGuard('google') {
         maxAge: 5 * 60 * 1000,
       });
       // Pass state to Passport so it is forwarded in the redirect URL.
-      (request as any)._googleOAuthState = state;
+      request._googleOAuthState = state;
       return super.canActivate(context) as Promise<boolean>;
     }
 

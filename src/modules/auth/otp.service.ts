@@ -25,10 +25,15 @@ const OTP_MAX_ATTEMPTS = 5;
 const OTP_RATE_LIMIT_WINDOW_MS = 60_000; // 1 minute
 const OTP_RATE_LIMIT_MAX_REQUESTS = 3; // max 3 OTP requests per minute per phone
 
+/** Minimal interface for the Africa's Talking SMS client used by this service. */
+interface AfricastalkingSmsClient {
+  send(options: { to: string[]; message: string; from?: string }): Promise<unknown>;
+}
+
 @Injectable()
 export class OtpService {
   private readonly logger = new Logger(OtpService.name);
-  private readonly smsClient: any;
+  private readonly smsClient: AfricastalkingSmsClient | null = null;
   private readonly hmacSecret: string;
 
   constructor(
