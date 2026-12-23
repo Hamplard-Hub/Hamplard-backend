@@ -17,6 +17,7 @@
     "start:prod": "node dist/main",
     "lint": "eslint \"{src,apps,libs,test}/**/*.ts\" --no-error-on-unmatched-pattern",
     "lint:fix": "eslint \"{src,apps,libs,test}/**/*.ts\" --no-error-on-unmatched-pattern --fix",
+    "lint:secrets": "bash scripts/check-secret-fallbacks.sh src",
     "test": "jest",
     "test:watch": "jest --watch",
     "test:cov": "jest --coverage --coverageReporters=text --coverageReporters=text-summary --coverageReporters=lcov --coverageReporters=json-summary",

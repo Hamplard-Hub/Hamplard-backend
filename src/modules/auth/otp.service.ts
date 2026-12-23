@@ -53,10 +53,18 @@ export class OtpService {
     }
 
     // OTP_HMAC_SECRET must be set in production. Fall back only in development.
-    this.hmacSecret =
+    const otpSecret =
       this.config.get<string>('OTP_HMAC_SECRET') ??
-      this.config.get<string>('JWT_SECRET') ??
-      'dev-only-fallback-secret';
+      this.config.get<string>('JWT_SECRET');
+    if (!otpSecret) {
+      if (process.env.NODE_ENV === 'production') {
+        throw new Error('OTP_HMAC_SECRET (or JWT_SECRET) must be set in production');
+      }
+      // Development-only fallback; never reaches production (guarded above).
+      this.hmacSecret = 'dev-only-otp-hmac-secret'; // nosec: dev fallback
+    } else {
+      this.hmacSecret = otpSecret;
+    }
   }
 
   /**

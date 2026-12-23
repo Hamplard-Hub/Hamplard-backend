@@ -309,13 +309,14 @@ export class CdnService {
     try {
       const purgeUrl = this.config.get<string>('CDN_PURGE_URL');
       if (purgeUrl) {
+        const purgeBearerToken = this.config.get<string>('CDN_PURGE_TOKEN');
         await axios.post(
           purgeUrl,
           { paths: normalized },
           {
             timeout: 5000,
             headers: {
-              Authorization: `Bearer ${this.config.get<string>('CDN_PURGE_TOKEN', '')}`,
+              ...(purgeBearerToken ? { Authorization: `Bearer ${purgeBearerToken}` } : {}),
             },
           },
         );

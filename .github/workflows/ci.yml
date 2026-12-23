@@ -42,6 +42,9 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      - name: Check for secret fallbacks
+        run: bash scripts/check-secret-fallbacks.sh src
+
       - name: Run tests with coverage thresholds
         run: npm run test:cov
 

@@ -35,7 +35,7 @@ export class CaptchaService {
     private readonly config: ConfigService,
     private readonly rl: RedisRateLimitService,
   ) {
-    this.secretKey = this.config.get<string>('CAPTCHA_SECRET_KEY', '');
+    this.secretKey = this.config.get<string>('CAPTCHA_SECRET_KEY') ?? '';
     this.verifyUrl = this.config.get<string>(
       'CAPTCHA_VERIFY_URL',
       'https://www.google.com/recaptcha/api/siteverify',
