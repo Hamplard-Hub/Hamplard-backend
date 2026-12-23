@@ -9,7 +9,7 @@ import { FeeCalculatorService } from '../billing/fee-calculator.service';
 import { SearchService, CourseSearchDocument } from '../search/search.service';
 import { CacheService } from '../../common/cache/cache.service';
 import { CdnService } from '../uploads/cdn.service';
-import { CourseStatus, NotificationType, UserRole, AuditAction, AuditTargetType, EnrollmentStatus } from '@prisma/client';
+import { CourseStatus, NotificationType, UserRole, AuditAction, AuditTargetType, EnrollmentStatus, Prisma } from '@prisma/client';
 import { CreateCourseDto } from './dto/create-course.dto';
 import { UpdateCourseDto } from './dto/update-course.dto';
 import { SetPrerequisitesDto } from './dto/set-prerequisites.dto';
@@ -21,6 +21,34 @@ export interface CourseActor {
   stellarAddress?: string | null;
   role: UserRole;
 }
+
+/**
+ * Structural view of a course curriculum used by the lesson-media and public
+ * outline mappers. Prisma payloads (and restore/backup payloads shaped like
+ * them) satisfy these interfaces, so the mappers stay typed without `any`.
+ */
+interface LessonView {
+  id: string;
+  moduleId: string;
+  title: string;
+  type: string;
+  duration?: number | null;
+  position: number;
+  isFree: boolean;
+  videoUrl?: string | null | undefined;
+  videoRenditions?: unknown;
+  content?: string | null;
+  resourceUrl?: string | null;
+}
+
+interface ModuleView {
+  lessons: LessonView[];
+}
+
+interface CourseView {
+  modules: ModuleView[];
+}
+
 
 @Injectable()
 export class CoursesService {
@@ -307,7 +335,7 @@ export class CoursesService {
       page = 1, limit = 20, sortOrder = 'desc',
     } = filters;
 
-    const where: any = {};
+    const where: Prisma.CourseWhereInput = {};
     if (category)          where.category = category;
     if (level)             where.level = level;
     if (status)            where.status = status;
@@ -366,9 +394,11 @@ export class CoursesService {
     });
     if (!course) throw new NotFoundException(`Course ${id} not found`);
 
+    const instructorUserId = course.instructor?.id;
     const isOwner =
       (!!viewer?.stellarAddress && viewer.stellarAddress === course.instructorAddress) ||
-      (!!viewer?.userId && (viewer.userId === (course as any).instructorId || viewer.userId === (course as any).instructor?.id));
+      (!!viewer?.userId &&
+        (viewer.userId === course.instructorAddress || viewer.userId === instructorUserId));
     const isAdmin = !!viewer?.isAdmin || viewer?.role === UserRole.ADMIN || viewer?.role === 'ADMIN';
 
     // Owners and admins always get the full view (with signed media URLs).
@@ -457,15 +487,15 @@ export class CoursesService {
    * Issue #335: lesson videos are private assets. Lessons the viewer may play
    * here get a short-lived signed URL; the rest have their videoUrl removed.
    */
-  private withLessonMedia<T extends { modules: any[] }>(
+  private withLessonMedia<T extends CourseView>(
     course: T,
-    canPlay: (lesson: any) => boolean,
+    canPlay: (lesson: LessonView) => boolean,
   ): T {
     return {
       ...course,
-      modules: course.modules.map((module: any) => ({
+      modules: course.modules.map((module) => ({
         ...module,
-        lessons: module.lessons.map((lesson: any) => {
+        lessons: module.lessons.map((lesson) => {
           if (!canPlay(lesson)) {
             const rest = { ...lesson };
             delete rest.videoUrl;
@@ -479,19 +509,19 @@ export class CoursesService {
           };
         }),
       })),
-    };
+    } as T;
   }
 
   /**
    * Strips paid lesson content from a course, keeping only the outline
    * fields (title, type, duration, isFree) plus content for free lessons.
    */
-  private toPublicOutline(course: any) {
+  private toPublicOutline<T extends CourseView>(course: T): T {
     return {
       ...course,
-      modules: course.modules.map((module: any) => ({
+      modules: course.modules.map((module) => ({
         ...module,
-        lessons: module.lessons.map((lesson: any) => {
+        lessons: module.lessons.map((lesson) => {
           const base = {
             id: lesson.id,
             moduleId: lesson.moduleId,
@@ -515,7 +545,7 @@ export class CoursesService {
           return base;
         }),
       })),
-    };
+    } as T;
   }
 
   async getCategories() {

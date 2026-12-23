@@ -163,7 +163,8 @@ export class EnrollmentsService {
       });
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
-        const target = String((error.meta as any)?.target ?? '');
+        const meta = (error.meta ?? {}) as Record<string, unknown>;
+        const target = String(meta.target ?? '');
         if (target.includes('couponId')) {
           throw new ConflictException('You have already used this coupon for this course');
         }
@@ -528,14 +529,14 @@ export class EnrollmentsService {
     studentId?: string;
     courseId?: string;
     txHash?: string;
-    status?: any;
+    status?: EnrollmentStatus;
     page?: number;
     limit?: number;
   }) {
     const page = query.page || 1;
     const limit = query.limit || 20;
 
-    const where: any = {};
+    const where: Prisma.EnrollmentWhereInput = {};
     if (query.studentId) where.studentId = query.studentId;
     if (query.courseId) where.courseId = query.courseId;
     if (query.txHash) where.txHash = { contains: query.txHash, mode: 'insensitive' };
@@ -691,7 +692,7 @@ export class EnrollmentsService {
           courseId: data.courseId,
           amountPaid: data.amountPaid,
           txHash: data.txHash ?? null,
-          status: (data.status as any) ?? 'ACTIVE',
+          status: this.toEnrollmentStatus(data.status) ?? EnrollmentStatus.ACTIVE,
           progressPercent: data.progressPercent ?? 0,
           completedAt: data.completedAt ?? null,
           ...(data.enrolledAt ? { enrolledAt: data.enrolledAt } : {}),
@@ -713,7 +714,7 @@ export class EnrollmentsService {
         data: {
           amountPaid: data.amountPaid,
           txHash: data.txHash ?? null,
-          status: (data.status as any) ?? existing.status,
+          status: this.toEnrollmentStatus(data.status) ?? existing.status,
           progressPercent: data.progressPercent ?? 0,
           completedAt: data.completedAt ?? null,
           ...(data.enrolledAt ? { enrolledAt: data.enrolledAt } : {}),
@@ -723,15 +724,14 @@ export class EnrollmentsService {
     }
 
     // merge
-    const incomingProgress = data.progressPercent ?? 0;
-    const preferIncoming = incomingProgress >= existing.progressPercent;
+    const incomingProgress = data.progressPercent ?? 0;    const preferIncoming = incomingProgress >= existing.progressPercent;
     const enrollment = await this.prisma.enrollment.update({
       where: { id: existing.id },
       data: {
         amountPaid: preferIncoming ? data.amountPaid : existing.amountPaid,
         txHash: data.txHash ?? existing.txHash,
         status: preferIncoming
-          ? ((data.status as any) ?? existing.status)
+          ? (this.toEnrollmentStatus(data.status) ?? existing.status)
           : existing.status,
         progressPercent: Math.max(existing.progressPercent, incomingProgress),
         completedAt: preferIncoming
@@ -894,5 +894,15 @@ export class EnrollmentsService {
       code += chars.charAt(Math.floor(Math.random() * chars.length));
     }
     return code;
+  }
+
+  /**
+   * Narrows a raw status string coming from a backup/restore payload to the
+   * EnrollmentStatus enum. Unknown values fall back to the caller's default.
+   */
+  private toEnrollmentStatus(status?: string): EnrollmentStatus | undefined {
+    if (!status) return undefined;
+    const known = Object.values(EnrollmentStatus) as string[];
+    return known.includes(status) ? (status as EnrollmentStatus) : undefined;
   }
 }

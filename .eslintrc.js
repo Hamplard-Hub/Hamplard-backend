@@ -17,6 +17,18 @@ module.exports = {
     jest: true,
   },
   ignorePatterns: ['.eslintrc.js', 'dist/', 'coverage/', 'node_modules/'],
+  overrides: [
+    // Issues #602/#603: the courses and enrollments modules are typed
+    // end-to-end (DTOs + Prisma payload types), so `any` is now a hard error
+    // there. Spec files are excluded — test doubles may use loose types.
+    {
+      files: ['src/modules/courses/**/*.ts', 'src/modules/enrollments/**/*.ts'],
+      excludedFiles: ['**/*.spec.ts'],
+      rules: {
+        '@typescript-eslint/no-explicit-any': 'error',
+      },
+    },
+  ],
   rules: {
     // Formatting is owned by Prettier (`npm run format` / `npm run format:check`).
     // It is not enforced through ESLint yet so that lint can pass without a

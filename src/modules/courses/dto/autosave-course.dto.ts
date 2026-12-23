@@ -20,7 +20,7 @@ export class AutosaveCourseDto {
   @ApiProperty({ description: 'JSON data object containing current state of course edits', example: { title: 'Advanced Tailoring', category: 'Tailoring', modules: [] } })
   @IsObject()
   @IsNotEmpty()
-  data: Record<string, any>;
+  data: Record<string, unknown>;
 
   @ApiProperty({ required: false, description: 'Client draft version for optimistic locking conflict detection', example: 1 })
   @IsOptional()

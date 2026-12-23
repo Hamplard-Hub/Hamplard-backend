@@ -5,13 +5,29 @@ import {
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { QueueService } from '../../common/queue/queue.service';
-import { NotificationType } from '@prisma/client';
+import { NotificationType, Prisma } from '@prisma/client';
 import { CreateAnnouncementDto } from './dto/create-announcement.dto';
 
 export interface CourseActor {
   id: string;
   stellarAddress?: string | null;
   role: string;
+}
+
+/** Announcement row as returned by createAnnouncement (creator included). */
+type AnnouncementWithCreator = Prisma.AnnouncementGetPayload<{
+  include: { createdBy: { select: { id: true; name: true; email: true } } };
+}>;
+
+/** Announcement row as returned in course listings (minimal creator info). */
+type AnnouncementListItem = Prisma.AnnouncementGetPayload<{
+  include: { createdBy: { select: { id: true; name: true } } };
+}>;
+
+/** Paginated announcement listing payload. */
+interface AnnouncementsPage {
+  data: AnnouncementListItem[];
+  meta: { total: number; page: number; limit: number };
 }
 
 @Injectable()
@@ -49,7 +65,7 @@ export class AnnouncementsService {
     courseId: string,
     user: CourseActor,
     dto: CreateAnnouncementDto,
-  ): Promise<any> {
+  ): Promise<AnnouncementWithCreator> {
     // Verify the course exists and user is owner/admin
     const course = await this.prisma.course.findUnique({
       where: { id: courseId },
@@ -107,7 +123,7 @@ export class AnnouncementsService {
     limit = 20,
     userId?: string,
     userRole?: string,
-  ): Promise<any> {
+  ): Promise<AnnouncementsPage> {
     // Verify course exists
     const course = await this.prisma.course.findUnique({
       where: { id: courseId },
@@ -154,7 +170,7 @@ export class AnnouncementsService {
    * Queue notifications for all enrolled students asynchronously.
    * This fans out to the notification system which handles rate limiting and delivery.
    */
-  private async queueNotificationsForEnrolledStudents(announcement: any): Promise<void> {
+  private async queueNotificationsForEnrolledStudents(announcement: AnnouncementWithCreator): Promise<void> {
     // Get all enrolled students for the course
     const enrollments = await this.prisma.enrollment.findMany({
       where: { courseId: announcement.courseId },
