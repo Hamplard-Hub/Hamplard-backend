@@ -1132,4 +1132,164 @@ describe('CoursesService status transitions (issue #232)', () => {
     });
   });
 });
+
+// -------------------------------------------------
+// PREREQUISITES — cycle detection & unknown IDs
+// -------------------------------------------------
+
+describe('setPrerequisites() — cycle detection & validation', () => {
+  let service: CoursesService;
+
+  // Minimal tx client handed to the $transaction callback.
+  // coursePrerequisite.findMany returns "other edges already in the DB"
+  // (i.e. every edge whose courseId !== the one being updated).
+  const makeTx = (otherEdges: Array<{ courseId: string; prerequisiteId: string }>) => ({
+    coursePrerequisite: {
+      deleteMany: jest.fn().mockResolvedValue({}),
+      createMany:  jest.fn().mockResolvedValue({}),
+      findMany:    jest.fn().mockResolvedValue(otherEdges),
+    },
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    service = new CoursesService(
+      mockPrisma as any,
+      mockNotifications as any,
+      {} as any,
+      mockSearchService as any,
+      mockCache as any,
+      { get: jest.fn(() => 20) } as any,
+      {} as any,
+    );
+  });
+
+  const ownerCourse = (id: string) => ({
+    id,
+    instructorAddress: OWNER.stellarAddress,
+    instructorId: OWNER.id,
+    instructor: { id: OWNER.id, stellarAddress: OWNER.stellarAddress },
+    status: CourseStatus.ACTIVE,
+  });
+
+  /** Wire up Prisma mocks for a successful setPrerequisites call. */
+  const mockSuccess = (
+    courseId: string,
+    prereqIds: string[],
+    otherEdges: Array<{ courseId: string; prerequisiteId: string }> = [],
+  ) => {
+    mockPrisma.course.findUnique.mockResolvedValue(ownerCourse(courseId));
+    mockPrisma.course.findMany.mockResolvedValue(
+      prereqIds.map((id) => ({ id })),
+    );
+    const tx = makeTx(otherEdges);
+    mockPrisma.$transaction.mockImplementation(async (cb: (tx: typeof tx) => Promise<unknown>) =>
+      cb(tx),
+    );
+    return tx;
+  };
+
+  // ── self-cycle ────────────────────────────────────────────────────────────
+  it('rejects a self-cycle (course lists itself as a prerequisite)', async () => {
+    mockPrisma.course.findUnique.mockResolvedValue(ownerCourse('A'));
+    // findMany for unknown-ID check won't be reached (self-check is earlier).
+
+    await expect(
+      service.setPrerequisites('A', OWNER, { prerequisiteIds: ['A'] } as any),
+    ).rejects.toThrow(ConflictException);
+
+    // No DB writes should occur.
+    expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  // ── 2-node cycle: A→B, then B→A ──────────────────────────────────────────
+  it('rejects a 2-node cycle (A requires B, B requires A)', async () => {
+    // We are updating course B to require A.
+    // The DB already contains the edge A→B.
+    mockSuccess('B', ['A'], [{ courseId: 'A', prerequisiteId: 'B' }]);
+
+    await expect(
+      service.setPrerequisites('B', OWNER, { prerequisiteIds: ['A'] } as any),
+    ).rejects.toThrow(ConflictException);
+  });
+
+  it('includes the cycle path in the 2-node ConflictException message', async () => {
+    mockSuccess('B', ['A'], [{ courseId: 'A', prerequisiteId: 'B' }]);
+
+    const err = await service
+      .setPrerequisites('B', OWNER, { prerequisiteIds: ['A'] } as any)
+      .catch((e) => e);
+
+    expect(err).toBeInstanceOf(ConflictException);
+    // Both nodes must appear in the reported path.
+    expect(err.message).toMatch(/A/);
+    expect(err.message).toMatch(/B/);
+  });
+
+  // ── 3-node cycle: A→B→C→A ────────────────────────────────────────────────
+  it('rejects a 3-node cycle (A→B, B→C already exist; adding C→A closes the loop)', async () => {
+    // Updating course C to require A; existing DB has A→B and B→C.
+    mockSuccess('C', ['A'], [
+      { courseId: 'A', prerequisiteId: 'B' },
+      { courseId: 'B', prerequisiteId: 'C' },
+    ]);
+
+    await expect(
+      service.setPrerequisites('C', OWNER, { prerequisiteIds: ['A'] } as any),
+    ).rejects.toThrow(ConflictException);
+  });
+
+  // ── clean DAG — no cycle ─────────────────────────────────────────────────
+  it('accepts a valid DAG (A→B, A→C, B→C — no cycle)', async () => {
+    // Updating course A to require B and C; existing DB has B→C.
+    mockSuccess('A', ['B', 'C'], [{ courseId: 'B', prerequisiteId: 'C' }]);
+
+    // getPrerequisites is called after the transaction.
+    mockPrisma.coursePrerequisite.findMany.mockResolvedValue([]);
+
+    await expect(
+      service.setPrerequisites('A', OWNER, { prerequisiteIds: ['B', 'C'] } as any),
+    ).resolves.toBeDefined();
+  });
+
+  // ── unknown prerequisite IDs ──────────────────────────────────────────────
+  it('throws BadRequestException (400) listing unknown prerequisite IDs', async () => {
+    mockPrisma.course.findUnique.mockResolvedValue(ownerCourse('A'));
+    // Only 'B' exists; 'GHOST' does not.
+    mockPrisma.course.findMany.mockResolvedValue([{ id: 'B' }]);
+
+    const err = await service
+      .setPrerequisites('A', OWNER, { prerequisiteIds: ['B', 'GHOST'] } as any)
+      .catch((e) => e);
+
+    expect(err).toBeInstanceOf(BadRequestException);
+    expect(err.message).toMatch(/GHOST/);
+    // Transaction must not be entered.
+    expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('throws BadRequestException listing ALL unknown IDs when none exist', async () => {
+    mockPrisma.course.findUnique.mockResolvedValue(ownerCourse('A'));
+    mockPrisma.course.findMany.mockResolvedValue([]); // nothing found
+
+    const err = await service
+      .setPrerequisites('A', OWNER, { prerequisiteIds: ['X', 'Y', 'Z'] } as any)
+      .catch((e) => e);
+
+    expect(err).toBeInstanceOf(BadRequestException);
+    expect(err.message).toMatch(/X/);
+    expect(err.message).toMatch(/Y/);
+    expect(err.message).toMatch(/Z/);
+  });
+
+  it('does not query course.findMany when prerequisiteIds is empty (clears list)', async () => {
+    mockSuccess('A', [], []);
+    mockPrisma.coursePrerequisite.findMany.mockResolvedValue([]);
+
+    await service.setPrerequisites('A', OWNER, { prerequisiteIds: [] } as any);
+
+    // No ID-existence check needed for an empty list.
+    expect(mockPrisma.course.findMany).not.toHaveBeenCalled();
+  });
+});
 });
