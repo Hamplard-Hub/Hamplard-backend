@@ -5,6 +5,9 @@
   "author": "Hamplard Team",
   "private": true,
   "license": "MIT",
+  "engines": {
+    "node": ">=20 <23"
+  },
   "scripts": {
     "build": "nest build",
     "start": "nest start",

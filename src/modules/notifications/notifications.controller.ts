@@ -1,5 +1,5 @@
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
+import { ApiTags, ApiOperation, ApiBearerAuth, ApiOkResponse, ApiQuery } from '@nestjs/swagger';
 import { NotificationType } from '@prisma/client';
 import { NotificationsService } from './notifications.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
@@ -87,5 +87,43 @@ export class NotificationsController {
   @ApiOperation({ summary: 'Enable or disable the daily digest email' })
   updateDigestPreference(@CurrentUser('id') userId: string, @Body('emailEnabled') emailEnabled: boolean) {
     return this.notificationsService.updateDigestPreference(userId, emailEnabled);
+  }
+
+  /**
+   * Public endpoint — no authentication required.
+   *
+   * Verifies a signed unsubscribe token and disables the email channel for
+   * the notification type encoded in the token. Returns 400 for invalid or
+   * expired tokens so callers can distinguish between the two failure modes.
+   *
+   * Supports both GET (clicked from an email client) and POST (RFC 8058
+   * one-click unsubscribe, used by mail clients that send a machine POST).
+   */
+  @Get('unsubscribe')
+  @ApiOperation({
+    summary: 'One-click email unsubscribe (GET — clicked from email client)',
+    description:
+      'Verifies the signed token from the email link and disables the email ' +
+      'channel for that notification type. No authentication required. ' +
+      'Returns 400 for invalid or expired tokens.',
+  })
+  @ApiQuery({ name: 'token', required: true, description: 'Signed unsubscribe token from the email link' })
+  @ApiOkResponse({ description: 'Successfully unsubscribed.' })
+  unsubscribeGet(@Query('token') token: string) {
+    return this.notificationsService.processUnsubscribeToken(token);
+  }
+
+  @Post('unsubscribe')
+  @ApiOperation({
+    summary: 'One-click email unsubscribe (POST — RFC 8058 machine-driven)',
+    description:
+      'Verifies the signed token and disables the email channel. ' +
+      'Used by mail clients that issue a POST for List-Unsubscribe=One-Click. ' +
+      'No authentication required.',
+  })
+  @ApiQuery({ name: 'token', required: true, description: 'Signed unsubscribe token' })
+  @ApiOkResponse({ description: 'Successfully unsubscribed.' })
+  unsubscribePost(@Query('token') token: string) {
+    return this.notificationsService.processUnsubscribeToken(token);
   }
 }
