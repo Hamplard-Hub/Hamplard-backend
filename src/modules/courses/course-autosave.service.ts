@@ -5,6 +5,7 @@ import {
   ConflictException,
   Logger,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AutosaveCourseDto } from './dto/autosave-course.dto';
 
@@ -53,7 +54,7 @@ export class CourseAutosaveService {
         where: { id: dto.draftId },
         data: {
           title: dto.title ?? existingDraft.title,
-          data: dto.data,
+          data: dto.data as Prisma.InputJsonValue,
           version: existingDraft.version + 1,
           lastSavedAt: now,
         },
@@ -89,7 +90,7 @@ export class CourseAutosaveService {
           where: { id: existingDraft.id },
           data: {
             title: dto.title ?? existingDraft.title,
-            data: dto.data,
+            data: dto.data as Prisma.InputJsonValue,
             version: existingDraft.version + 1,
             lastSavedAt: now,
           },
@@ -106,7 +107,7 @@ export class CourseAutosaveService {
           instructorId,
           instructorAddress,
           title: dto.title,
-          data: dto.data,
+          data: dto.data as Prisma.InputJsonValue,
           version: 1,
           lastSavedAt: now,
         },
@@ -122,7 +123,7 @@ export class CourseAutosaveService {
         instructorId,
         instructorAddress,
         title: dto.title,
-        data: dto.data,
+        data: dto.data as Prisma.InputJsonValue,
         version: 1,
         lastSavedAt: now,
       },
@@ -136,7 +137,7 @@ export class CourseAutosaveService {
    * Provides recovered draft on next login or session restore.
    */
   async getRecoveredDraft(instructorId: string, courseId?: string) {
-    const whereCondition: any = { instructorId };
+    const whereCondition: Prisma.CourseDraftWhereInput = { instructorId };
     if (courseId) {
       whereCondition.courseId = courseId;
     }

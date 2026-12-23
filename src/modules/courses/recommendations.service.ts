@@ -1,6 +1,6 @@
 import { Injectable, NotFoundException, Logger } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
-import { CourseStatus } from '@prisma/client';
+import { CourseStatus, Prisma } from '@prisma/client';
 import { CacheService } from '../../common/cache/cache.service';
 
 /** Cache namespace + TTL for recommendation results (5 minutes). */
@@ -12,7 +12,7 @@ export interface RecommendedCourseItem {
   title: string;
   category: string;
   level: string;
-  price: any;
+  price: Prisma.Decimal;
   avgRating: number;
   totalEnrollments: number;
   thumbnailUrl?: string | null;
