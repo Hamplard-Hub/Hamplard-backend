@@ -105,6 +105,7 @@ enum NotificationType {
   COURSE_SUBMITTED_FOR_REVIEW // for admins
   REVIEW_REPLY          // instructor replied to a student's course review
   ENROLLMENT_EXPIRY_REMINDER // student: enrollment expires in 7d / 1d
+  NEW_DEVICE_LOGIN      // security alert on login from a new device/IP
 }
 
 enum RefundStatus {

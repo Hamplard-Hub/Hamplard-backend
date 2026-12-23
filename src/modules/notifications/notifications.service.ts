@@ -818,6 +818,7 @@ export class NotificationsService {
       PAYOUT_PROCESSED: '💸',
       PAYOUT_SCHEDULED: '📅',
       REVIEW_REPLY: '💬',
+      NEW_DEVICE_LOGIN: '🔐',
     };
 
     const unsubscribeUrl = userId ? this.buildUnsubscribeUrl(userId, type) : null;

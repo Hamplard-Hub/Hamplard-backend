@@ -303,8 +303,45 @@ describe('NotificationsService', () => {
 
       expect(prefs[NotificationType.COURSE_APPROVED]).toEqual({ email: false, push: true, inApp: false });
       expect(prefs[NotificationType.NEW_ENROLLMENT]).toEqual({ email: true, push: true, inApp: true });
+      expect(prefs[NotificationType.NEW_DEVICE_LOGIN]).toEqual({ email: true, push: true, inApp: true });
       expect(Object.keys(prefs)).toHaveLength(Object.values(NotificationType).length);
       expect(mockPrisma.notificationPreference.create).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('NEW_DEVICE_LOGIN preferences', () => {
+    it('skips email when NEW_DEVICE_LOGIN email preference is disabled', async () => {
+      mockPrisma.notificationPreference.findUnique.mockResolvedValue({
+        email: false,
+        push: false,
+        inApp: false,
+      });
+
+      await service.notifyUser(
+        'user-1',
+        NotificationType.NEW_DEVICE_LOGIN,
+        'New login from an unrecognized device',
+        'Review sessions at https://app.hamplard.test/settings/sessions',
+      );
+
+      expect(mockQueue.enqueueNotificationEmail).not.toHaveBeenCalled();
+    });
+
+    it('hides NEW_DEVICE_LOGIN from the in-app feed when inApp preference is disabled', async () => {
+      mockPrisma.$transaction.mockImplementation((ops) => Promise.all(ops));
+      mockPrisma.notification.findMany.mockResolvedValue([]);
+      mockPrisma.notification.count.mockResolvedValue(0);
+      mockPrisma.notificationPreference.findMany.mockResolvedValue([
+        { type: NotificationType.NEW_DEVICE_LOGIN },
+      ]);
+
+      await service.findForUser('user-1');
+
+      expect(mockPrisma.notification.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { userId: 'user-1', type: { notIn: [NotificationType.NEW_DEVICE_LOGIN] } },
+        }),
+      );
     });
   });
 

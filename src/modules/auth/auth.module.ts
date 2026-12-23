@@ -23,6 +23,7 @@ import { TwoFactorService } from './two-factor.service';
 import { CacheService } from '../../common/cache/cache.service';
 import { AuthUserCacheModule } from '../../common/auth-user/auth-user-cache.module';
 import { FeatureFlagsModule } from '../feature-flags/feature-flags.module';
+import { NotificationsModule } from '../notifications/notifications.module';
 
 import { ThrottlerModule } from '@nestjs/throttler';
 import { RedisRateLimitModule } from '../../common/redis-rate-limit/redis-rate-limit.module';
@@ -53,6 +54,7 @@ import { RedisRateLimitModule } from '../../common/redis-rate-limit/redis-rate-l
     ReferralsModule,
     NotificationsModule,
     FeatureFlagsModule,
+    NotificationsModule,
   ],
   controllers: [
     AuthController,

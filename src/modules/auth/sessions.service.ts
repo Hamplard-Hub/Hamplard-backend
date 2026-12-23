@@ -1,9 +1,18 @@
 // sessions.service.ts — issue #69: session and device management
 import { Injectable, NotFoundException, ForbiddenException, Logger } from '@nestjs/common';
 // issue #416: session revocation linked to refresh-token family
-import { Injectable, NotFoundException, ForbiddenException } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  NotFoundException,
+  ForbiddenException,
+  Optional,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { NotificationType } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { silentError } from '../../common/utils/silent-error';
+import { NotificationsService } from '../notifications/notifications.service';
 
 export interface DeviceMetadata {
   userAgent?: string;
@@ -35,7 +44,11 @@ function parseDeviceLabel(userAgent?: string): string | undefined {
 export class SessionsService {
   private readonly logger = new Logger(SessionsService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly notifications?: NotificationsService,
+    @Optional() private readonly config?: ConfigService,
+  ) {}
 
   async createSession(params: {
     userId: string;
@@ -46,7 +59,18 @@ export class SessionsService {
     familyId?: string;
   }) {
     const { userId, jti, refreshFamilyId, expiresAt, meta, familyId } = params;
-    return this.prisma.session.create({
+    const deviceLabel = parseDeviceLabel(meta?.userAgent);
+    const ipAddress = meta?.ipAddress;
+
+    const isNewDevice = await this.isNewDeviceLogin(
+      userId,
+      deviceLabel,
+      ipAddress,
+      familyId,
+      refreshFamilyId,
+    );
+
+    const session = await this.prisma.session.create({
       data: {
         userId,
         jti,
@@ -54,10 +78,117 @@ export class SessionsService {
         refreshFamilyId,
         expiresAt,
         userAgent: meta?.userAgent,
-        ipAddress: meta?.ipAddress,
-        deviceLabel: parseDeviceLabel(meta?.userAgent),
+        ipAddress,
+        deviceLabel,
       },
     });
+
+    if (isNewDevice && this.notifications) {
+      await this.notifyNewDeviceLogin(userId, session);
+    }
+
+    return session;
+  }
+
+  private async isNewDeviceLogin(
+    userId: string,
+    deviceLabel?: string,
+    ipAddress?: string,
+    familyId?: string,
+    refreshFamilyId?: string,
+  ): Promise<boolean> {
+    if (!this.notifications) return false;
+    if (!deviceLabel && !ipAddress) return false;
+
+    try {
+      // Token rotation on an existing session family is not a new login,
+      // even if the client's IP changes mid-session.
+      const familyMatches = [
+        ...(familyId ? [{ familyId }] : []),
+        ...(refreshFamilyId ? [{ refreshFamilyId }] : []),
+      ];
+      if (familyMatches.length > 0) {
+        const sameFamily = await this.prisma.session.findFirst({
+          where: { userId, OR: familyMatches },
+          select: { id: true },
+        });
+        if (sameFamily) return false;
+      }
+
+      const knownDevice = await this.prisma.session.findFirst({
+        where: {
+          userId,
+          deviceLabel: deviceLabel ?? null,
+          ipAddress: ipAddress ?? null,
+        },
+        select: { id: true },
+      });
+      if (knownDevice) return false;
+
+      // Only alert when the user already has at least one prior session;
+      // the very first login establishes their baseline device.
+      const anyPriorSession = await this.prisma.session.findFirst({
+        where: { userId },
+        select: { id: true },
+      });
+      return Boolean(anyPriorSession);
+    } catch (error) {
+      this.logger.warn(
+        `Failed to check whether login is from a new device for user ${userId}: ${(error as Error).message}`,
+      );
+      return false;
+    }
+  }
+
+  private async notifyNewDeviceLogin(
+    userId: string,
+    session: {
+      id: string;
+      deviceLabel: string | null;
+      ipAddress: string | null;
+      userAgent: string | null;
+      createdAt?: Date;
+    },
+  ): Promise<void> {
+    if (!this.notifications) return;
+
+    const device = session.deviceLabel ?? 'Unknown device';
+    const ip = session.ipAddress ?? 'unknown IP';
+    const sessionsUrl = this.getSessionsPageUrl();
+    const title = 'New login from an unrecognized device';
+    const message =
+      `We detected a new sign-in to your account from ${device} (IP: ${ip}). ` +
+      `If this wasn't you, review and revoke your active sessions here: ${sessionsUrl}`;
+
+    try {
+      await this.notifications.notifyUser(
+        userId,
+        NotificationType.NEW_DEVICE_LOGIN,
+        title,
+        message,
+        {
+          sessionId: session.id,
+          deviceLabel: session.deviceLabel,
+          ipAddress: session.ipAddress,
+          userAgent: session.userAgent,
+          sessionsUrl,
+          loggedInAt: (session.createdAt ?? new Date()).toISOString(),
+        },
+      );
+    } catch (error) {
+      this.logger.error(
+        `Failed to send new device login notification for user ${userId}`,
+        (error as Error).message,
+      );
+    }
+  }
+
+  private getSessionsPageUrl(): string {
+    const frontendUrl = (
+      this.config?.get<string>('FRONTEND_URL', 'http://localhost:3001') ??
+      'http://localhost:3001'
+    ).replace(/\/$/, '');
+    return `${frontendUrl}/settings/sessions`;
   }
 
   /** Used by JwtAuthGuard to reject requests carrying a revoked/expired session token. */
