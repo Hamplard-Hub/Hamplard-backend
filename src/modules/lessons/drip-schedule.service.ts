@@ -16,6 +16,7 @@ export const DRIP_RESYNC_JOB = 'drip-resync';
 const MAX_NOTIFICATION_ATTEMPTS = 5;
 const NOTIFICATION_BATCH_SIZE = 100;
 const MAX_NOTIFICATION_BATCHES_PER_TICK = 50;
+const DRIP_RESYNC_BATCH_SIZE = 500;
 
 @Injectable()
 export class DripScheduleService {
@@ -226,22 +227,42 @@ export class DripScheduleService {
    */
   async processDripResyncJob(payload: { courseId: string }) {
     const { courseId } = payload;
-    const enrollments = await this.prisma.enrollment.findMany({
-      where: { courseId, status: 'ACTIVE' },
-      select: { id: true },
-    });
+    let lastEnrollmentId: string | undefined;
+    let processed = 0;
 
-    for (const enrollment of enrollments) {
-      try {
-        await this.calculateAndSyncUnlockScheduleBatched(enrollment.id);
-      } catch (err: any) {
-        this.logger.error(
-          `Failed to resync drip schedule for enrollment ${enrollment.id}: ${err.message}`,
-        );
+    while (true) {
+      const enrollments = await this.prisma.enrollment.findMany({
+        where: {
+          courseId,
+          status: 'ACTIVE',
+          ...(lastEnrollmentId ? { id: { gt: lastEnrollmentId } } : {}),
+        },
+        orderBy: { id: 'asc' },
+        select: { id: true },
+        take: DRIP_RESYNC_BATCH_SIZE,
+      });
+      if (enrollments.length === 0) {
+        break;
+      }
+
+      for (const enrollment of enrollments) {
+        try {
+          await this.calculateAndSyncUnlockScheduleBatched(enrollment.id);
+        } catch (err: any) {
+          this.logger.error(
+            `Failed to resync drip schedule for enrollment ${enrollment.id}: ${err.message}`,
+          );
+        }
+      }
+
+      processed += enrollments.length;
+      lastEnrollmentId = enrollments[enrollments.length - 1].id;
+      if (enrollments.length < DRIP_RESYNC_BATCH_SIZE) {
+        break;
       }
     }
 
-    return { courseId, processed: enrollments.length };
+    return { courseId, processed };
   }
 
   /**
@@ -473,31 +494,49 @@ export class DripScheduleService {
       });
     }
 
-    // Bulk override for all lessons in the enrollment
-    const lessons = await this.prisma.lesson.findMany({
-      where: { module: { courseId: enrollment.courseId } },
-      select: { id: true },
-    });
-
-    for (const l of lessons) {
-      await this.prisma.enrollmentLessonUnlock.upsert({
-        where: { enrollmentId_lessonId: { enrollmentId, lessonId: l.id } },
-        update: {
-          isOverridden: true,
-          overriddenBy: instructorIdOrAddress,
-          unlockAt: unlockTime,
+    // Bulk override all lessons while keeping each lookup bounded.
+    let lastLessonId: string | undefined;
+    let count = 0;
+    while (true) {
+      const lessons = await this.prisma.lesson.findMany({
+        where: {
+          module: { courseId: enrollment.courseId },
+          ...(lastLessonId ? { id: { gt: lastLessonId } } : {}),
         },
-        create: {
-          enrollmentId,
-          lessonId: l.id,
-          isOverridden: true,
-          overriddenBy: instructorIdOrAddress,
-          unlockAt: unlockTime,
-        },
+        orderBy: { id: 'asc' },
+        select: { id: true },
+        take: DRIP_RESYNC_BATCH_SIZE,
       });
+      if (lessons.length === 0) {
+        break;
+      }
+
+      for (const lesson of lessons) {
+        await this.prisma.enrollmentLessonUnlock.upsert({
+          where: { enrollmentId_lessonId: { enrollmentId, lessonId: lesson.id } },
+          update: {
+            isOverridden: true,
+            overriddenBy: instructorIdOrAddress,
+            unlockAt: unlockTime,
+          },
+          create: {
+            enrollmentId,
+            lessonId: lesson.id,
+            isOverridden: true,
+            overriddenBy: instructorIdOrAddress,
+            unlockAt: unlockTime,
+          },
+        });
+      }
+
+      count += lessons.length;
+      lastLessonId = lessons[lessons.length - 1].id;
+      if (lessons.length < DRIP_RESYNC_BATCH_SIZE) {
+        break;
+      }
     }
 
-    return { success: true, count: lessons.length, overrideUnlockAt: unlockTime };
+    return { success: true, count, overrideUnlockAt: unlockTime };
   }
 
   /**

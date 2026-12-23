@@ -18,6 +18,9 @@ export type MilestoneEvent = {
   type: BadgeRequirementType;
 };
 
+const MAX_PAGE_SIZE = 100;
+const QUERY_BATCH_SIZE = 500;
+
 @Injectable()
 export class BadgesService {
   constructor(private readonly prisma: PrismaService) {}
@@ -51,15 +54,34 @@ export class BadgesService {
     };
   }
 
-  getActiveBadges() {
-    return this.prisma.badge.findMany({
-      where: { isActive: true },
-      orderBy: { createdAt: 'asc' },
-    });
+  async getActiveBadges(page = 1, limit = 20) {
+    const pageNum = Math.max(1, page);
+    const pageLimit = Math.min(MAX_PAGE_SIZE, Math.max(1, limit));
+    const where = { isActive: true };
+
+    const [data, total] = await Promise.all([
+      this.prisma.badge.findMany({
+        where,
+        orderBy: { createdAt: 'asc' },
+        skip: (pageNum - 1) * pageLimit,
+        take: pageLimit,
+      }),
+      this.prisma.badge.count({ where }),
+    ]);
+
+    return {
+      data,
+      meta: {
+        total,
+        page: pageNum,
+        limit: pageLimit,
+        totalPages: Math.ceil(total / pageLimit),
+      },
+    };
   }
 
   async seedCatalog(badges: CreateBadgeInput[]) {
-    await this.prisma.$transaction(
+    const seededBadges = await this.prisma.$transaction(
       badges.map((badge) =>
         this.prisma.badge.upsert({
           where: { code: badge.code },
@@ -69,7 +91,9 @@ export class BadgesService {
       ),
     );
 
-    return this.prisma.badge.findMany({ orderBy: { createdAt: 'asc' } });
+    return seededBadges.sort(
+      (first, second) => first.createdAt.getTime() - second.createdAt.getTime(),
+    );
   }
 
   async updateBadge(id: string, input: UpdateBadgeInput) {
@@ -94,30 +118,51 @@ export class BadgesService {
     }
 
     return this.prisma.$transaction(async (transaction) => {
-      const badges = await transaction.badge.findMany({
-        where: { isActive: true, requirementType: event.type },
-      });
-      const earned = await transaction.studentBadge.findMany({
-        where: { studentId },
-        select: { badgeId: true },
-      });
-      const earnedIds = new Set(earned.map(({ badgeId }) => badgeId));
       const eligible: Badge[] = [];
+      let cursor: string | undefined;
 
-      for (const badge of badges) {
-        if (
-          !earnedIds.has(badge.id) &&
-          (await this.verifyRequirement(transaction, studentId, badge))
-        ) {
-          eligible.push(badge);
+      while (true) {
+        const badges = await transaction.badge.findMany({
+          where: { isActive: true, requirementType: event.type },
+          orderBy: { id: 'asc' },
+          take: QUERY_BATCH_SIZE,
+          ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+        });
+        if (badges.length === 0) {
+          break;
+        }
+
+        const earned = await transaction.studentBadge.findMany({
+          where: { studentId, badgeId: { in: badges.map(({ id }) => id) } },
+          select: { badgeId: true },
+          take: QUERY_BATCH_SIZE,
+        });
+        const earnedIds = new Set(earned.map(({ badgeId }) => badgeId));
+
+        for (const badge of badges) {
+          if (
+            !earnedIds.has(badge.id) &&
+            (await this.verifyRequirement(transaction, studentId, badge))
+          ) {
+            eligible.push(badge);
+          }
+        }
+
+        cursor = badges[badges.length - 1].id;
+        if (badges.length < QUERY_BATCH_SIZE) {
+          break;
         }
       }
 
       if (eligible.length > 0) {
-        await transaction.studentBadge.createMany({
-          data: eligible.map((badge) => ({ studentId, badgeId: badge.id })),
-          skipDuplicates: true,
-        });
+        for (let offset = 0; offset < eligible.length; offset += QUERY_BATCH_SIZE) {
+          await transaction.studentBadge.createMany({
+            data: eligible
+              .slice(offset, offset + QUERY_BATCH_SIZE)
+              .map((badge) => ({ studentId, badgeId: badge.id })),
+            skipDuplicates: true,
+          });
+        }
       }
 
       return {
@@ -128,7 +173,7 @@ export class BadgesService {
     });
   }
 
-  async getStudentShowcase(studentId: string) {
+  async getStudentShowcase(studentId: string, page = 1, limit = 20) {
     const student = await this.prisma.user.findUnique({
       where: { id: studentId },
       select: { id: true },
@@ -137,13 +182,31 @@ export class BadgesService {
       throw new NotFoundException('Student not found');
     }
 
-    const badges = await this.prisma.studentBadge.findMany({
-      where: { studentId },
-      include: { badge: true },
-      orderBy: { awardedAt: 'desc' },
-    });
+    const pageNum = Math.max(1, page);
+    const pageLimit = Math.min(MAX_PAGE_SIZE, Math.max(1, limit));
+    const where = { studentId };
 
-    return { studentId, badges };
+    const [badges, total] = await Promise.all([
+      this.prisma.studentBadge.findMany({
+        where,
+        include: { badge: true },
+        orderBy: { awardedAt: 'desc' },
+        skip: (pageNum - 1) * pageLimit,
+        take: pageLimit,
+      }),
+      this.prisma.studentBadge.count({ where }),
+    ]);
+
+    return {
+      studentId,
+      badges,
+      meta: {
+        total,
+        page: pageNum,
+        limit: pageLimit,
+        totalPages: Math.ceil(total / pageLimit),
+      },
+    };
   }
 
   private async verifyRequirement(
@@ -153,16 +216,12 @@ export class BadgesService {
   ): Promise<boolean> {
     switch (badge.requirementType) {
       case BadgeRequirementType.LESSONS_COMPLETED: {
-        const enrollments = await transaction.enrollment.findMany({
-          where: { studentId },
-          select: {
-            lessonProgress: { where: { completed: true }, select: { id: true } },
+        const completedLessons = await transaction.lessonProgress.count({
+          where: {
+            completed: true,
+            enrollment: { studentId },
           },
         });
-        const completedLessons = enrollments.reduce(
-          (total, enrollment) => total + enrollment.lessonProgress.length,
-          0,
-        );
         return completedLessons >= badge.requirementValue;
       }
       case BadgeRequirementType.COURSES_COMPLETED: {
