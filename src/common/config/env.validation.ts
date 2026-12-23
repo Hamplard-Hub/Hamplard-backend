@@ -125,6 +125,15 @@ export class EnvironmentVariables {
   @IsOptional()
   STELLAR_RPC_URL?: string;
 
+  /**
+   * Comma-separated list of Soroban RPC endpoints.
+   * When set, it takes precedence over STELLAR_RPC_URL.
+   * Example: https://rpc1.example.com,https://rpc2.example.com
+   */
+  @IsString()
+  @IsOptional()
+  STELLAR_RPC_URLS?: string;
+
   @IsString()
   @IsOptional()
   HAMPLARD_CONTRACT_ID?: string;
@@ -668,8 +677,8 @@ export function validate(config: Record<string, unknown>): EnvironmentVariables 
     if (!config.DATABASE_URL) {
       validationErrors.push('- DATABASE_URL: must be explicitly provided in production');
     }
-    if (!config.STELLAR_RPC_URL) {
-      validationErrors.push('- STELLAR_RPC_URL: must be explicitly provided in production');
+    if (!config.STELLAR_RPC_URL && !config.STELLAR_RPC_URLS) {
+      validationErrors.push('- STELLAR_RPC_URL (or STELLAR_RPC_URLS): must be explicitly provided in production');
     }
     if (!config.HAMPLARD_CONTRACT_ID) {
       validationErrors.push('- HAMPLARD_CONTRACT_ID: must be explicitly provided in production');

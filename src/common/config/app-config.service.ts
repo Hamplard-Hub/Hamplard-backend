@@ -100,6 +100,20 @@ export class AppConfigService {
     return this.config.get('STELLAR_RPC_URL');
   }
 
+  /**
+   * Returns all configured Stellar RPC URLs in priority order.
+   * STELLAR_RPC_URLS (comma-separated) is used when present;
+   * falls back to the single STELLAR_RPC_URL value.
+   */
+  get stellarRpcUrls(): string[] {
+    const multi = this.config.get('STELLAR_RPC_URLS');
+    if (multi) {
+      return multi.split(',').map((u: string) => u.trim()).filter(Boolean);
+    }
+    const single = this.config.get('STELLAR_RPC_URL');
+    return single ? [single] : [];
+  }
+
   get hamplardContractId(): string | undefined {
     return this.config.get('HAMPLARD_CONTRACT_ID');
   }
