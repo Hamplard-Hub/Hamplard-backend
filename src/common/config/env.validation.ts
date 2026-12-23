@@ -547,7 +547,7 @@ export class EnvironmentVariables {
   @IsOptional()
   PLATFORM_TAX_ID?: string;
 
-  /** HMAC secret for signing checkout quotes; falls back to JWT_SECRET (issue #333). */
+  /** Dedicated HMAC secret for signing checkout quotes (issue #333). */
   @IsString()
   @IsOptional()
   CHECKOUT_QUOTE_SECRET?: string;
@@ -679,6 +679,11 @@ export function validate(config: Record<string, unknown>): EnvironmentVariables 
     }
     if (isPlaceholderSecret(validatedConfig.CDN_SIGNING_SECRET)) {
       validationErrors.push('- CDN_SIGNING_SECRET: must be set to a secure, non-default value in production');
+    }
+    if (isPlaceholderSecret(validatedConfig.CHECKOUT_QUOTE_SECRET)) {
+      validationErrors.push('- CHECKOUT_QUOTE_SECRET: must be set to a secure, non-default value in production');
+    } else if (validatedConfig.CHECKOUT_QUOTE_SECRET === validatedConfig.JWT_SECRET) {
+      validationErrors.push('- CHECKOUT_QUOTE_SECRET: must be different from JWT_SECRET in production');
     }
     if (!config.DATABASE_URL) {
       validationErrors.push('- DATABASE_URL: must be explicitly provided in production');

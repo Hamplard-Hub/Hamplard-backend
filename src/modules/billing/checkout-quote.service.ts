@@ -72,10 +72,11 @@ export class CheckoutQuoteService {
     private readonly coupons: CouponsService,
     private readonly referrals: ReferralsService,
   ) {
-    this.secret =
-      this.config.get<string>('CHECKOUT_QUOTE_SECRET')
-      || this.config.get<string>('JWT_SECRET')
-      || 'hamplard-checkout-quote-dev-secret';
+    const secret = this.config.get<string>('CHECKOUT_QUOTE_SECRET');
+    if (!secret) {
+      throw new Error('CHECKOUT_QUOTE_SECRET must be configured to sign checkout quotes');
+    }
+    this.secret = secret;
     this.ttlSeconds = Number(
       this.config.get('CHECKOUT_QUOTE_TTL_SECONDS', DEFAULT_QUOTE_TTL_SECONDS),
     );
