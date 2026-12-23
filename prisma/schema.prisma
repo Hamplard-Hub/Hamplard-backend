@@ -476,7 +476,7 @@ model Session {
   revokedAt    DateTime?
 
   // Relations
-  user User @relation("UserSessions", fields: [userId], references: [id])
+  user User @relation("UserSessions", fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
   @@index([familyId])
@@ -513,7 +513,7 @@ model Course {
   updatedAt           DateTime     @updatedAt
 
   // Relations
-  instructor    User          @relation("InstructorCourses", fields: [instructorAddress], references: [stellarAddress])
+  instructor    User          @relation("InstructorCourses", fields: [instructorAddress], references: [stellarAddress], onDelete: Restrict)
   modules       CourseModule[]
   enrollments   Enrollment[]
   certificates  Certificate[]
@@ -579,7 +579,7 @@ model CourseModule {
   updatedAt   DateTime @updatedAt
 
   // Relations
-  course   Course   @relation(fields: [courseId], references: [id])
+  course   Course   @relation(fields: [courseId], references: [id], onDelete: Cascade)
   lessons  Lesson[]
 
   // Issue #581: Course curriculum queries filter by courseId.
@@ -610,7 +610,7 @@ model Lesson {
   updatedAt    DateTime    @updatedAt
 
   // Relations
-  module      CourseModule @relation(fields: [moduleId], references: [id])
+  module      CourseModule @relation(fields: [moduleId], references: [id], onDelete: Cascade)
   progress    LessonProgress[]
   assignment  Assignment?
   quizQuestions QuizQuestion[]
@@ -694,7 +694,7 @@ model Assignment {
   createdAt    DateTime @default(now())
 
   // Relations
-  lesson      Lesson    @relation(fields: [lessonId], references: [id])
+  lesson      Lesson    @relation(fields: [lessonId], references: [id], onDelete: Cascade)
   submissions AssignmentSubmission[]
 
   @@map("assignments")
@@ -712,8 +712,8 @@ model AssignmentSubmission {
   reviewedAt   DateTime?
 
   // Relations
-  assignment Assignment @relation(fields: [assignmentId], references: [id])
-  student    User       @relation(fields: [studentId], references: [id])
+  assignment Assignment @relation(fields: [assignmentId], references: [id], onDelete: Cascade)
+  student    User       @relation(fields: [studentId], references: [id], onDelete: Cascade)
 
   @@unique([assignmentId, studentId])
   @@index([status])
@@ -748,8 +748,8 @@ model Enrollment {
   checkoutQuoteId   String?        @unique
 
   // Relations
-  student        User                 @relation(fields: [studentId], references: [id])
-  course         Course               @relation(fields: [courseId], references: [id])
+  student        User                 @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  course         Course               @relation(fields: [courseId], references: [id], onDelete: Restrict)
   lessonProgress LessonProgress[]
   refunds        Refund[]
   invoice        Invoice?
@@ -886,8 +886,8 @@ model WishlistItem {
   createdAt      DateTime  @default(now())
 
   // Relations
-  student User   @relation(fields: [studentId], references: [id])
-  course  Course @relation(fields: [courseId], references: [id])
+  student User   @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  course  Course @relation(fields: [courseId], references: [id], onDelete: Cascade)
 
   @@unique([studentId, courseId])
   @@index([studentId])
@@ -905,8 +905,8 @@ model LessonProgress {
   updatedAt    DateTime @updatedAt
 
   // Relations
-  enrollment Enrollment @relation(fields: [enrollmentId], references: [id])
-  lesson     Lesson     @relation(fields: [lessonId], references: [id])
+  enrollment Enrollment @relation(fields: [enrollmentId], references: [id], onDelete: Cascade)
+  lesson     Lesson     @relation(fields: [lessonId], references: [id], onDelete: Cascade)
 
   @@unique([enrollmentId, lessonId])
   @@map("lesson_progress")
@@ -927,9 +927,9 @@ model Certificate {
   issuedAt        DateTime  @default(now())
 
   // Relations
-  student   User              @relation(fields: [studentId], references: [id])
-  revokedBy User?             @relation("CertificatesRevoked", fields: [revokedById], references: [id])
-  course    Course            @relation(fields: [courseId], references: [id])
+  student   User              @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  revokedBy User?             @relation("CertificatesRevoked", fields: [revokedById], references: [id], onDelete: SetNull)
+  course    Course            @relation(fields: [courseId], references: [id], onDelete: Restrict)
   share     CertificateShare?
 
   @@unique([studentId, courseId])
@@ -992,7 +992,7 @@ model ChainEvent {
   createdAt  DateTime @default(now())
 
   // Relations
-  course Course? @relation(fields: [courseId], references: [id])
+  course Course? @relation(fields: [courseId], references: [id], onDelete: SetNull)
 
   @@index([courseId])
   @@index([eventName])
@@ -1036,7 +1036,7 @@ model Notification {
   createdAt DateTime         @default(now())
 
   // Relations
-  user User @relation(fields: [userId], references: [id])
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
   @@index([read])
@@ -1055,7 +1055,7 @@ model NotificationDeviceToken {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  user User @relation(fields: [userId], references: [id])
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
   @@index([isActive])
@@ -1072,7 +1072,7 @@ model NotificationPreference {
   createdAt DateTime         @default(now())
   updatedAt DateTime         @updatedAt
 
-  user User @relation(fields: [userId], references: [id])
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([userId, type])
   @@index([userId])
@@ -1087,7 +1087,7 @@ model NotificationDigestPreference {
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
 
-  user User @relation(fields: [userId], references: [id])
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("notification_digest_preferences")
 }
@@ -1108,7 +1108,7 @@ model SmsMessage {
   updatedAt         DateTime        @updatedAt
 
   // Relations
-  user User? @relation(fields: [userId], references: [id])
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
 
   @@index([userId])
   @@index([status])
@@ -1127,7 +1127,7 @@ model Exam {
   createdAt     DateTime      @default(now())
   updatedAt     DateTime      @updatedAt
 
-  course        Course        @relation(fields: [courseId], references: [id])
+  course        Course        @relation(fields: [courseId], references: [id], onDelete: Cascade)
   attempts      ExamAttempt[]
 
   @@map("exams")
@@ -1143,8 +1143,8 @@ model ExamAttempt {
   answers     Json?    // Submitted answers
   attemptedAt DateTime @default(now())
 
-  exam        Exam     @relation(fields: [examId], references: [id])
-  student     User     @relation(fields: [studentId], references: [id])
+  exam        Exam     @relation(fields: [examId], references: [id], onDelete: Cascade)
+  student     User     @relation(fields: [studentId], references: [id], onDelete: Cascade)
 
   @@index([examId, studentId])
   @@map("exam_attempts")
@@ -1165,7 +1165,7 @@ model LiveSession {
   createdAt         DateTime          @default(now())
   updatedAt         DateTime          @updatedAt
 
-  course            Course            @relation(fields: [courseId], references: [id])
+  course            Course            @relation(fields: [courseId], references: [id], onDelete: Cascade)
   rsvps             LiveSessionRsvp[]
 
   @@index([courseId])
@@ -1187,7 +1187,7 @@ model PayoutSchedule {
   updatedAt         DateTime        @updatedAt
 
   // Relations
-  instructor User     @relation("PayoutSchedule", fields: [instructorId], references: [id])
+  instructor User     @relation("PayoutSchedule", fields: [instructorId], references: [id], onDelete: Cascade)
   payouts    Payout[]
 
   @@map("payout_schedules")
@@ -1209,8 +1209,8 @@ model Payout {
   updatedAt        DateTime        @updatedAt
 
   // Relations
-  schedule    PayoutSchedule? @relation(fields: [scheduleId], references: [id])
-  instructor  User            @relation("Payouts", fields: [instructorId], references: [id])
+  schedule    PayoutSchedule? @relation(fields: [scheduleId], references: [id], onDelete: SetNull)
+  instructor  User            @relation("Payouts", fields: [instructorId], references: [id], onDelete: Restrict)
 
   @@index([instructorId])
   @@index([status])
@@ -1239,8 +1239,8 @@ model Coupon {
   updatedAt       DateTime     @updatedAt
 
   // Relations
-  createdBy   User          @relation("CouponCreator", fields: [createdById], references: [id])
-  course      Course?       @relation(fields: [courseId], references: [id])
+  createdBy   User          @relation("CouponCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  course      Course?       @relation(fields: [courseId], references: [id], onDelete: Restrict)
   redemptions CouponRedemption[]
 
   // Issue #582: Coupon usage counts and stats queries.
@@ -1258,8 +1258,8 @@ model CouponRedemption {
   redeemedAt DateTime @default(now())
 
   // Relations
-  coupon Coupon @relation(fields: [couponId], references: [id])
-  user   User   @relation("CouponRedemptions", fields: [userId], references: [id])
+  coupon Coupon @relation(fields: [couponId], references: [id], onDelete: Restrict)
+  user   User   @relation("CouponRedemptions", fields: [userId], references: [id], onDelete: Restrict)
 
   @@unique([couponId, userId, courseId])
   // Redemption history: `WHERE couponId = ? ORDER BY redeemedAt DESC`.
@@ -1286,8 +1286,8 @@ model Dispute {
   updatedAt      DateTime             @updatedAt
 
   // Relations
-  filedBy    User  @relation("DisputesFiled", fields: [filedById], references: [id])
-  resolvedBy User? @relation("DisputesResolved", fields: [resolvedById], references: [id])
+  filedBy    User  @relation("DisputesFiled", fields: [filedById], references: [id], onDelete: Restrict)
+  resolvedBy User? @relation("DisputesResolved", fields: [resolvedById], references: [id], onDelete: SetNull)
 
   @@index([filedById])
   @@index([status])
@@ -1316,8 +1316,8 @@ model KycSubmission {
   updatedAt      DateTime        @updatedAt
 
   // Relations
-  instructor  User  @relation("KycSubmissions", fields: [instructorId], references: [id])
-  reviewedBy  User? @relation("KycReviews", fields: [reviewedById], references: [id])
+  instructor  User  @relation("KycSubmissions", fields: [instructorId], references: [id], onDelete: Restrict)
+  reviewedBy  User? @relation("KycReviews", fields: [reviewedById], references: [id], onDelete: SetNull)
 
   @@index([instructorId])
   @@index([status])
@@ -1349,8 +1349,8 @@ model ModerationFlag {
   updatedAt      DateTime         @updatedAt
 
   // Relations
-  reporter   User  @relation("ReportsFiled", fields: [reporterId], references: [id])
-  resolvedBy User? @relation("ReportsHandled", fields: [resolvedById], references: [id])
+  reporter   User  @relation("ReportsFiled", fields: [reporterId], references: [id], onDelete: Restrict)
+  resolvedBy User? @relation("ReportsHandled", fields: [resolvedById], references: [id], onDelete: SetNull)
 
   @@index([targetType, targetId])
   @@index([status])
@@ -1375,8 +1375,8 @@ model CourseReview {
   updatedAt       DateTime  @updatedAt
 
   // Relations
-  course  Course @relation(fields: [courseId], references: [id])
-  student User   @relation(fields: [studentId], references: [id])
+  course  Course @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  student User   @relation(fields: [studentId], references: [id], onDelete: Cascade)
 
   @@unique([courseId, studentId])
   @@index([courseId])
@@ -1394,7 +1394,7 @@ model UserPoints {
   updatedAt        DateTime  @updatedAt
 
   // Relations
-  user User @relation(fields: [userId], references: [id])
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("user_points")
 }
@@ -1408,7 +1408,7 @@ model PointsAward {
   createdAt    DateTime           @default(now())
 
   // Relations
-  user User @relation(fields: [userId], references: [id])
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([userId, activityType, awardedDate])
   @@index([userId])
@@ -1459,8 +1459,8 @@ model Question {
   updatedAt DateTime  @updatedAt
 
   // Relations
-  lesson  Lesson   @relation(fields: [lessonId], references: [id])
-  author  User     @relation("QuestionsAsked", fields: [authorId], references: [id])
+  lesson  Lesson   @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+  author  User     @relation("QuestionsAsked", fields: [authorId], references: [id], onDelete: Cascade)
   answers Answer[]
 
   @@index([lessonId])
@@ -1479,8 +1479,8 @@ model Answer {
   updatedAt    DateTime  @updatedAt
 
   // Relations
-  question Question @relation(fields: [questionId], references: [id])
-  author   User     @relation("AnswersGiven", fields: [authorId], references: [id])
+  question Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  author   User     @relation("AnswersGiven", fields: [authorId], references: [id], onDelete: Cascade)
 
   @@index([questionId])
   @@map("answers")
@@ -1501,7 +1501,7 @@ model DiscussionComment {
   updatedAt       DateTime             @updatedAt
 
   // Relations
-  author User @relation(fields: [authorId], references: [id])
+  author User @relation(fields: [authorId], references: [id], onDelete: Cascade)
 
   @@index([discussionId])
   @@index([authorId])
@@ -1526,9 +1526,9 @@ model EnrollmentFraudFlag {
   updatedAt         DateTime        @updatedAt
 
   // Relations
-  enrollment Enrollment? @relation(fields: [enrollmentId], references: [id])
-  student    User        @relation("StudentFraudFlags", fields: [studentId], references: [id])
-  reviewedBy User?       @relation("FraudReviewedBy", fields: [reviewedById], references: [id])
+  enrollment Enrollment? @relation(fields: [enrollmentId], references: [id], onDelete: SetNull)
+  student    User        @relation("StudentFraudFlags", fields: [studentId], references: [id], onDelete: Restrict)
+  reviewedBy User?       @relation("FraudReviewedBy", fields: [reviewedById], references: [id], onDelete: SetNull)
 
   @@index([studentId])
   @@index([status])
@@ -1557,8 +1557,8 @@ model Refund {
   updatedAt       DateTime     @updatedAt
 
   // Relations
-  enrollment Enrollment @relation(fields: [enrollmentId], references: [id])
-  student    User       @relation(fields: [studentId], references: [id])
+  enrollment Enrollment @relation(fields: [enrollmentId], references: [id], onDelete: Restrict)
+  student    User       @relation(fields: [studentId], references: [id], onDelete: Restrict)
   reviewedBy User?      @relation("RefundReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
 
   @@index([enrollmentId])
@@ -1582,7 +1582,7 @@ model Bundle {
   updatedAt         DateTime @updatedAt
 
   // Relations
-  instructor  User               @relation("InstructorBundles", fields: [instructorAddress], references: [stellarAddress])
+  instructor  User               @relation("InstructorBundles", fields: [instructorAddress], references: [stellarAddress], onDelete: Restrict)
   courses     BundleCourse[]
   enrollments BundleEnrollment[]
 
@@ -1596,8 +1596,8 @@ model BundleCourse {
   courseId String
 
   // Relations
-  bundle Bundle @relation(fields: [bundleId], references: [id])
-  course Course @relation(fields: [courseId], references: [id])
+  bundle Bundle @relation(fields: [bundleId], references: [id], onDelete: Cascade)
+  course Course @relation(fields: [courseId], references: [id], onDelete: Cascade)
 
   @@unique([bundleId, courseId])
   @@map("bundle_courses")
@@ -1612,8 +1612,8 @@ model BundleEnrollment {
   enrolledAt DateTime @default(now())
 
   // Relations
-  bundle  Bundle @relation(fields: [bundleId], references: [id])
-  student User   @relation(fields: [studentId], references: [id])
+  bundle  Bundle @relation(fields: [bundleId], references: [id], onDelete: Restrict)
+  student User   @relation(fields: [studentId], references: [id], onDelete: Restrict)
 
   @@unique([bundleId, studentId])
   @@map("bundle_enrollments")
@@ -1631,9 +1631,9 @@ model Invoice {
   issuedAt      DateTime @default(now())
 
   // Relations
-  enrollment Enrollment @relation(fields: [enrollmentId], references: [id])
-  student    User       @relation(fields: [studentId], references: [id])
-  course     Course     @relation(fields: [courseId], references: [id])
+  enrollment Enrollment @relation(fields: [enrollmentId], references: [id], onDelete: Restrict)
+  student    User       @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  course     Course     @relation(fields: [courseId], references: [id], onDelete: Restrict)
 
   // "My invoices": `WHERE studentId = ? ORDER BY issuedAt DESC`.
   @@index([studentId, issuedAt])
@@ -1655,7 +1655,7 @@ model ReferralCode {
   updatedAt        DateTime @updatedAt
 
   // Relations
-  user      User       @relation(fields: [userId], references: [id])
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
   referrals Referral[]
 
   @@map("referral_codes")
@@ -1674,9 +1674,9 @@ model Referral {
   updatedAt      DateTime       @updatedAt
 
   // Relations
-  referralCode ReferralCode     @relation(fields: [referralCodeId], references: [id])
-  referrer     User             @relation("ReferralsMade", fields: [referrerId], references: [id])
-  referredUser User             @relation("ReferredBy", fields: [referredUserId], references: [id])
+  referralCode ReferralCode     @relation(fields: [referralCodeId], references: [id], onDelete: Restrict)
+  referrer     User             @relation("ReferralsMade", fields: [referrerId], references: [id], onDelete: Restrict)
+  referredUser User             @relation("ReferredBy", fields: [referredUserId], references: [id], onDelete: Restrict)
   rewards      ReferralReward[]
 
   @@index([referrerId])
@@ -1702,8 +1702,8 @@ model ReferralReward {
   updatedAt     DateTime             @updatedAt
 
   // Relations
-  referral    Referral @relation(fields: [referralId], references: [id])
-  beneficiary User     @relation("ReferralRewards", fields: [beneficiaryId], references: [id])
+  referral    Referral @relation(fields: [referralId], references: [id], onDelete: Restrict)
+  beneficiary User     @relation("ReferralRewards", fields: [beneficiaryId], references: [id], onDelete: Restrict)
 
   @@index([beneficiaryId, status])
   @@index([referralId])
@@ -1855,7 +1855,7 @@ model AdminAuditLog {
   createdAt  DateTime        @default(now()) // Intentionally no updatedAt — entries are immutable
 
   // Relations
-  actor User @relation("AuditLogActor", fields: [actorId], references: [id])
+  actor User @relation("AuditLogActor", fields: [actorId], references: [id], onDelete: Restrict)
 
   @@index([actorId])
   @@index([action])
@@ -1916,7 +1916,7 @@ model CourseRestoreJob {
   createdAt       DateTime            @default(now())
   updatedAt       DateTime            @updatedAt
 
-  requester User @relation("CourseRestoreRequester", fields: [requestedBy], references: [id])
+  requester User @relation("CourseRestoreRequester", fields: [requestedBy], references: [id], onDelete: Restrict)
 
   @@index([status])
   @@index([scheduledFor])
@@ -1954,7 +1954,7 @@ model CourseBackup {
   updatedAt        DateTime           @updatedAt
 
   course           Course             @relation(fields: [courseId], references: [id], onDelete: Cascade)
-  requester        User?              @relation("CourseBackupRequester", fields: [requestedBy], references: [id])
+  requester        User?              @relation("CourseBackupRequester", fields: [requestedBy], references: [id], onDelete: SetNull)
 
   @@unique([courseId, version])
   @@index([courseId])
@@ -2011,7 +2011,7 @@ model LearningPath {
   updatedAt    DateTime           @updatedAt
 
   // Relations
-  createdBy    User                 @relation("LearningPathCreator", fields: [createdById], references: [id])
+  createdBy    User                 @relation("LearningPathCreator", fields: [createdById], references: [id], onDelete: Restrict)
   courses      LearningPathCourse[]
   enrollments  LearningPathEnrollment[]
   certificates LearningPathCertificate[]
@@ -2047,7 +2047,7 @@ model LearningPathEnrollment {
   completedAt DateTime? // set when the path certificate is issued
 
   // Relations
-  student User         @relation(fields: [studentId], references: [id])
+  student User         @relation(fields: [studentId], references: [id], onDelete: Cascade)
   path    LearningPath @relation(fields: [pathId], references: [id], onDelete: Cascade)
 
   @@unique([studentId, pathId])
@@ -2065,7 +2065,7 @@ model LearningPathCertificate {
   issuedAt  DateTime @default(now())
 
   // Relations
-  student User          @relation(fields: [studentId], references: [id])
+  student User          @relation(fields: [studentId], references: [id], onDelete: Restrict)
   path    LearningPath? @relation(fields: [pathId], references: [id], onDelete: SetNull)
 
   @@unique([studentId, pathId])
