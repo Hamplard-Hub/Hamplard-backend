@@ -431,6 +431,103 @@ export class CouponsService {
   }
 
   // ----------------------------------------------------------
+  // PERFORMANCE STATS (issue #496)
+  // ----------------------------------------------------------
+
+  /**
+   * Coupon performance, aggregated in the database from the financial records
+   * of the enrollments that used the coupon (never from the coupon's face value).
+   *
+   * - A redemption is *valid* when it maps to an enrollment that exists (an
+   *   enrollment is only created after its on-chain payment verified, so failed
+   *   payments never appear) and is not REFUNDED.
+   * - Revenue = amountPaid - taxAmount per valid enrollment, less PROCESSED
+   *   refunds (partial refunds reduce it; floored at 0). Fully refunded
+   *   enrollments contribute neither revenue nor discount.
+   * - Discount given = the discount recorded on the redemption.
+   * - Days are UTC calendar days of `redeemedAt` (Prisma stores timestamps as UTC in
+   timestamp-without-tz columns, so no session-timezone conversion is applied).
+   * - Money is summed as Postgres numeric and as Prisma.Decimal, never floats.
+   *
+   * Conversion is intentionally not reported: the app does not track coupon
+   * views/attempts, so there is no meaningful denominator.
+   *
+   * Access follows findOne(): owner or admin; 404 for unknown ids, 403 otherwise.
+   */
+  async getStats(couponId: string, actor: CouponActor) {
+    const coupon = await this.findOne(couponId, actor);
+
+    const rows = await this.prisma.$queryRaw<
+      Array<{
+        day: string;
+        redemptions: number;
+        refunded: number;
+        revenue: string;
+        discount: string;
+      }>
+    >(Prisma.sql`
+      SELECT
+        to_char(r."redeemedAt", 'YYYY-MM-DD') AS day,
+        COUNT(*) FILTER (WHERE e.id IS NOT NULL AND e.status <> 'REFUNDED')::int AS redemptions,
+        COUNT(*) FILTER (WHERE e.status = 'REFUNDED')::int AS refunded,
+        COALESCE(SUM(
+          CASE WHEN e.id IS NOT NULL AND e.status <> 'REFUNDED'
+            THEN GREATEST(e."amountPaid" - e."taxAmount" - COALESCE(rf.refunded_amount, 0), 0)
+            ELSE 0 END
+        ), 0)::text AS revenue,
+        COALESCE(SUM(
+          CASE WHEN e.id IS NOT NULL AND e.status <> 'REFUNDED' THEN r.discount ELSE 0 END
+        ), 0)::text AS discount
+      FROM coupon_redemptions r
+      LEFT JOIN enrollments e
+        ON e."studentId" = r."userId" AND e."courseId" = r."courseId"
+      LEFT JOIN (
+        SELECT "enrollmentId", SUM(COALESCE("approvedAmount", 0)) AS refunded_amount
+        FROM refunds
+        WHERE status = 'PROCESSED'
+        GROUP BY "enrollmentId"
+      ) rf ON rf."enrollmentId" = e.id
+      WHERE r."couponId" = ${couponId}
+      GROUP BY 1
+      ORDER BY 1
+    `);
+
+    let totalRedemptions = 0;
+    let refundedRedemptions = 0;
+    let revenue = new Prisma.Decimal(0);
+    let discountGiven = new Prisma.Decimal(0);
+    const daily = rows.map((row) => {
+      const dayRevenue = new Prisma.Decimal(row.revenue);
+      const dayDiscount = new Prisma.Decimal(row.discount);
+      totalRedemptions += row.redemptions;
+      refundedRedemptions += row.refunded;
+      revenue = revenue.plus(dayRevenue);
+      discountGiven = discountGiven.plus(dayDiscount);
+      return {
+        date: row.day,
+        redemptions: row.redemptions,
+        revenue: dayRevenue.toFixed(2),
+        discountGiven: dayDiscount.toFixed(2),
+      };
+    });
+
+    return {
+      couponId: coupon.id,
+      code: coupon.code,
+      currency: 'USDC',
+      totalRedemptions,
+      refundedRedemptions,
+      revenue: revenue.toFixed(2),
+      discountGiven: discountGiven.toFixed(2),
+      daily,
+      conversion: {
+        available: false,
+        reason: 'Coupon views/attempts are not tracked, so no conversion rate can be computed.',
+      },
+    };
+  }
+
+  // ----------------------------------------------------------
   // HELPERS
   // ----------------------------------------------------------
 

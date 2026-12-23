@@ -93,6 +93,16 @@ export class CouponsController {
     return this.couponsService.getRedemptions(id, user, pagination.page, pagination.limit);
   }
 
+  @Get(':id/stats')
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.ADMIN, UserRole.INSTRUCTOR)
+  @ApiOperation({
+    summary: 'Coupon performance: redemptions, revenue, discount given and a daily breakdown (owner/admin only)',
+  })
+  getStats(@Param('id') id: string, @CurrentUser() user: CouponActor) {
+    return this.couponsService.getStats(id, user);
+  }
+
   // ----------------------------------------------------------
   // ALL AUTHENTICATED USERS — CHECKOUT VALIDATION
   // ----------------------------------------------------------
