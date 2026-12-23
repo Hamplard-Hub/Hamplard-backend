@@ -29,9 +29,9 @@ import { MergeTagsDto } from './dto/merge-tags.dto';
 import { AttachTagDto } from './dto/attach-tag.dto';
 import { QueryTagsDto } from './dto/query-tags.dto';
 
+// Issue #440 — tag reads are public so anonymous visitors can browse the
+// catalogue. Every write stays admin-only and is guarded per route.
 @ApiTags('tags')
-@ApiBearerAuth()
-@UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('tags')
 export class TagsController {
   constructor(private readonly tagsService: TagsService) {}
@@ -41,7 +41,9 @@ export class TagsController {
   // ----------------------------------------------------------
 
   @Post()
+  @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(UserRole.ADMIN)
+  @ApiBearerAuth()
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({
     summary: 'Create a new tag',
@@ -61,12 +63,11 @@ export class TagsController {
   // ----------------------------------------------------------
 
   @Get()
-  @Roles(UserRole.ADMIN, UserRole.INSTRUCTOR, UserRole.STUDENT)
   @ApiOperation({
     summary: 'List all tags sorted by popularity',
     description:
       'Returns a paginated list of tags ordered by usageCount descending. ' +
-      'Supports optional label search. Accessible to all authenticated users.',
+      'Supports optional label search. Public — no authentication required.',
   })
   @ApiQuery({ name: 'search', required: false, description: 'Filter by label (partial, case-insensitive)' })
   @ApiQuery({ name: 'page',   required: false, type: Number })
@@ -80,7 +81,6 @@ export class TagsController {
   // ----------------------------------------------------------
 
   @Get('course/:courseId')
-  @Roles(UserRole.ADMIN, UserRole.INSTRUCTOR, UserRole.STUDENT)
   @ApiOperation({
     summary: 'Get all tags attached to a course',
     description: 'Returns tags for the given course, sorted by popularity.',
@@ -95,7 +95,6 @@ export class TagsController {
   // ----------------------------------------------------------
 
   @Get(':id')
-  @Roles(UserRole.ADMIN, UserRole.INSTRUCTOR, UserRole.STUDENT)
   @ApiOperation({
     summary: 'Get tag details including attached courses',
   })
@@ -109,7 +108,9 @@ export class TagsController {
   // ----------------------------------------------------------
 
   @Patch(':id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(UserRole.ADMIN)
+  @ApiBearerAuth()
   @ApiOperation({
     summary: 'Update a tag label',
     description:
@@ -130,7 +131,9 @@ export class TagsController {
   // ----------------------------------------------------------
 
   @Delete(':id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(UserRole.ADMIN)
+  @ApiBearerAuth()
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Delete a tag',
@@ -150,7 +153,9 @@ export class TagsController {
   // ----------------------------------------------------------
 
   @Post(':id/merge')
+  @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(UserRole.ADMIN)
+  @ApiBearerAuth()
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Merge duplicate tags into a target tag',
@@ -173,7 +178,9 @@ export class TagsController {
   // ----------------------------------------------------------
 
   @Post(':id/attach')
+  @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(UserRole.ADMIN)
+  @ApiBearerAuth()
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Attach a tag to a course',
@@ -195,7 +202,9 @@ export class TagsController {
   // ----------------------------------------------------------
 
   @Delete(':id/detach/:courseId')
+  @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(UserRole.ADMIN)
+  @ApiBearerAuth()
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Detach a tag from a course',

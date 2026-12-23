@@ -17,6 +17,7 @@ import { ApiTags, ApiOperation, ApiBearerAuth, ApiParam, ApiProduces } from '@ne
 import { Response } from 'express';
 import { UserRole, LearningPathStatus } from '@prisma/client';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { OptionalJwtAuthGuard } from '../../common/guards/optional-jwt-auth.guard';
 import { Roles, RolesGuard } from '../../common/guards/roles.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { PaginationQueryDto } from '../../common/dto/pagination.dto';
@@ -27,9 +28,10 @@ import { UpdatePathDto } from './dto/update-path.dto';
 import { SetPathCoursesDto } from './dto/set-courses.dto';
 import { QueryPathsDto } from './dto/query-paths.dto';
 
+// Issue #440 — listing and viewing PUBLISHED paths is public. Anonymous and
+// non-admin callers never see DRAFT or ARCHIVED paths; admins (identified by an
+// optional bearer token) see everything. All other routes require a login.
 @ApiTags('learning-paths')
-@ApiBearerAuth()
-@UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('learning-paths')
 export class LearningPathsController {
   constructor(
@@ -64,7 +66,7 @@ export class LearningPathsController {
   // ----------------------------------------------------------
 
   @Get()
-  @Roles(UserRole.ADMIN, UserRole.INSTRUCTOR, UserRole.STUDENT)
+  @UseGuards(OptionalJwtAuthGuard)
   @ApiOperation({
     summary: 'List learning paths',
     description:
@@ -91,6 +93,8 @@ export class LearningPathsController {
   // ----------------------------------------------------------
 
   @Get('my')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @ApiBearerAuth()
   @Roles(UserRole.ADMIN, UserRole.INSTRUCTOR, UserRole.STUDENT)
   @ApiOperation({ summary: 'List the learning paths the current user has started, with progress' })
   findMine(
@@ -105,8 +109,8 @@ export class LearningPathsController {
   // ----------------------------------------------------------
 
   @Get(':id')
-  @Roles(UserRole.ADMIN, UserRole.INSTRUCTOR, UserRole.STUDENT)
-  @ApiOperation({ summary: 'Get learning path detail with its ordered courses' })
+  @UseGuards(OptionalJwtAuthGuard)
+  @ApiOperation({ summary: 'Get learning path detail with its ordered courses (public for PUBLISHED paths)' })
   @ApiParam({ name: 'id', description: 'Learning path UUID' })
   findOne(@Param('id') id: string, @CurrentUser() actor: PathActor) {
     return this.pathsService.findOne(id, actor);
@@ -128,6 +132,8 @@ export class LearningPathsController {
   }
 
   @Delete(':id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @ApiBearerAuth()
   @Roles(UserRole.ADMIN)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -168,6 +174,8 @@ export class LearningPathsController {
   // ----------------------------------------------------------
 
   @Post(':id/publish')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @ApiBearerAuth()
   @Roles(UserRole.ADMIN)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -182,6 +190,8 @@ export class LearningPathsController {
   }
 
   @Post(':id/unpublish')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @ApiBearerAuth()
   @Roles(UserRole.ADMIN)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Unpublish a learning path back to DRAFT' })
@@ -195,6 +205,8 @@ export class LearningPathsController {
   // ----------------------------------------------------------
 
   @Post(':id/enroll')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @ApiBearerAuth()
   @Roles(UserRole.ADMIN, UserRole.INSTRUCTOR, UserRole.STUDENT)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -212,6 +224,8 @@ export class LearningPathsController {
   }
 
   @Get(':id/certificate/download')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @ApiBearerAuth()
   @Roles(UserRole.ADMIN, UserRole.INSTRUCTOR, UserRole.STUDENT)
   @ApiProduces('application/pdf')
   @ApiOperation({ summary: 'Download the current user’s certificate for a completed path' })
@@ -237,6 +251,8 @@ export class LearningPathsController {
   // ----------------------------------------------------------
 
   @Get(':id/progress')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @ApiBearerAuth()
   @Roles(UserRole.ADMIN, UserRole.INSTRUCTOR, UserRole.STUDENT)
   @ApiOperation({
     summary: 'Get the current user’s progress across a learning path',

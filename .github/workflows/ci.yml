@@ -14,6 +14,22 @@ jobs:
     env:
       DATABASE_URL: postgresql://hamplard:password@localhost:5432/hamplard_db
 
+    # Empty database used to prove every migration applies from scratch (#466).
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: hamplard
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: hamplard_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U hamplard -d hamplard_db"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -35,6 +51,15 @@ jobs:
 
       - name: Strict TypeScript checks
         run: npm run typecheck:strict
+
+      - name: Check migration folder timestamps are unique (#467)
+        run: node scripts/check-migration-timestamps.js
+
+      - name: Apply all migrations to an empty database (#466)
+        run: npx prisma migrate deploy
+
+      - name: Typecheck, including spec files (#465)
+        run: npx tsc --noEmit -p tsconfig.json
 
       - name: Build
         run: npm run build
