@@ -1095,5 +1095,5 @@ Hamplard's backend implements a **hybrid blockchain architecture** that balances
 **Related Documentation:**
 - `README.md` - API endpoints and setup instructions
 - `prisma/schema.prisma` - Full database schema
-- `TESTING_GUIDE.md` - Testing strategy and test data
-- `IMPLEMENTATION_NOTES.md` - Feature implementation details
+- [`docs/TESTING.md`](docs/TESTING.md) - How to run the unit, e2e and coverage suites
+- [`docs/features/`](docs/features/) - Feature implementation notes

@@ -995,20 +995,60 @@ export class CoursesService {
   // ----------------------------------------------------------
 
   /**
-   * Admin-only endpoint to set the platform fee for a specific course.
+   * Admin-only: set the platform fee for a specific course.
    * Instructors cannot set this fee; it defaults from config or this method.
+   *
+   * Issue #476 — exposed as PATCH /courses/:id/platform-fee. The change and the
+   * audit entry are written in one transaction so a fee is never changed
+   * without a record of who changed it.
    */
-  async setPlatformFee(courseId: string, feePercent: number): Promise<void> {
-    if (feePercent < 0 || feePercent > 100) {
-      throw new ConflictException('Platform fee must be between 0 and 100');
+  async setPlatformFee(
+    courseId: string,
+    feePercent: number,
+    adminId: string,
+    ipAddress?: string,
+  ): Promise<{ id: string; platformFeePercent: number; previousPlatformFeePercent: number }> {
+    if (!Number.isInteger(feePercent) || feePercent < 0 || feePercent > 100) {
+      throw new BadRequestException('Platform fee must be a whole number between 0 and 100');
     }
 
-    await this.prisma.course.update({
+    const course = await this.prisma.course.findUnique({
       where: { id: courseId },
-      data: { platformFeePercent: feePercent },
+      select: { id: true, title: true, platformFeePercent: true },
+    });
+    if (!course) throw new NotFoundException('Course not found');
+
+    const previousPlatformFeePercent = course.platformFeePercent;
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const result = await tx.course.update({
+        where: { id: courseId },
+        data: { platformFeePercent: feePercent },
+        select: { id: true, platformFeePercent: true },
+      });
+
+      await tx.adminAuditLog.create({
+        data: {
+          actorId: adminId,
+          action: AuditAction.COURSE_PLATFORM_FEE_CHANGED,
+          targetType: AuditTargetType.COURSE,
+          targetId: courseId,
+          metadata: {
+            courseTitle: course.title,
+            previousPlatformFeePercent,
+            platformFeePercent: feePercent,
+          },
+          ipAddress,
+        },
+      });
+
+      return result;
     });
 
-    this.logger.log(`Course ${courseId} platform fee updated to ${feePercent}%`);
+    this.logger.log(
+      `Course ${courseId} platform fee changed ${previousPlatformFeePercent}% -> ${feePercent}% by admin ${adminId}`,
+    );
     await this.invalidateCourseCaches();
+    return { ...updated, previousPlatformFeePercent };
   }
 }

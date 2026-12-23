@@ -1,10 +1,11 @@
 // bundles.controller.ts
 import {
-  Controller, Get, Post, Body, Param, Query, UseGuards, HttpCode, HttpStatus,
+  Controller, Get, Post, Patch, Body, Param, Query, UseGuards, HttpCode, HttpStatus,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth, ApiQuery } from '@nestjs/swagger';
-import { BundlesService } from './bundles.service';
+import { BundlesService, BundleActor } from './bundles.service';
 import { CreateBundleDto } from './dto/create-bundle.dto';
+import { UpdateBundleDto } from './dto/update-bundle.dto';
 import { EnrollBundleDto } from './dto/enroll-bundle.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../../common/guards/roles.guard';
@@ -54,6 +55,29 @@ export class BundlesController {
     @Body() dto: CreateBundleDto,
   ) {
     return this.bundlesService.create(instructorId, instructorAddress, dto);
+  }
+
+  @Patch(':id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.INSTRUCTOR, UserRole.ADMIN)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Bundle owner or admin updates title, description, price, thumbnail or courses' })
+  update(
+    @Param('id') id: string,
+    @CurrentUser() user: BundleActor,
+    @Body() dto: UpdateBundleDto,
+  ) {
+    return this.bundlesService.update(id, user, dto);
+  }
+
+  @Post(':id/deactivate')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.INSTRUCTOR, UserRole.ADMIN)
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Bundle owner or admin takes a bundle off sale (existing enrollments are kept)' })
+  deactivate(@Param('id') id: string, @CurrentUser() user: BundleActor) {
+    return this.bundlesService.deactivate(id, user);
   }
 
   // ----------------------------------------------------------

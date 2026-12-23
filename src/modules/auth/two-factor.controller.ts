@@ -4,15 +4,15 @@ import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { TwoFactorService } from './two-factor.service';
 import { EnableTwoFactorDto, DisableTwoFactorDto, RegenerateRecoveryCodesDto } from './dto/two-factor.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
-import { RolesGuard, Roles } from '../../common/guards/roles.guard';
 import { Admin2faGuard, SkipAdmin2faCheck } from '../../common/guards/admin-2fa.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
-import { UserRole } from '@prisma/client';
 
+// Issue #475 — 2FA is available to every authenticated account (STUDENT,
+// INSTRUCTOR and ADMIN), so there is no role restriction here. Admin2faGuard
+// only constrains ADMIN users, which keeps the admin grace-setup flow intact.
 @ApiTags('auth')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard, RolesGuard, Admin2faGuard)
-@Roles(UserRole.ADMIN, UserRole.INSTRUCTOR)
+@UseGuards(JwtAuthGuard, Admin2faGuard)
 @Controller('auth/2fa')
 export class TwoFactorController {
   constructor(private readonly twoFactorService: TwoFactorService) { }
