@@ -7,13 +7,27 @@ import { CaptchaService } from '../src/modules/auth/captcha.service';
 import { EventsService } from '../src/modules/events/events.service';
 import { VirusScanService } from '../src/modules/uploads/virus-scan.service';
 import { PrismaService } from '../src/common/prisma/prisma.service';
+import { PUBLIC_USER_SELECT } from '../src/modules/users/dto/public-user.dto';
 
 describe('App E2E Test Suite', () => {
   let app: INestApplication;
   let keypair: Keypair;
   let nonce: string;
 
-  const mockUsers: any[] = [];
+  const mockUsers: any[] = [
+    {
+      id: 'instructor-1',
+      stellarAddress: 'GDINSTRUCTOR',
+      name: 'Demo Instructor',
+      bio: 'A public instructor bio',
+      avatarUrl: 'https://example.com/avatar.png',
+      role: 'INSTRUCTOR',
+      isVerified: true,
+      createdAt: new Date('2024-01-01T00:00:00.000Z'),
+      email: 'private@example.com',
+      _count: { coursesCreated: 3, certificates: 2 },
+    },
+  ];
   const mockCourses: any[] = [
     {
       id: 'c-1',
@@ -133,6 +147,30 @@ describe('App E2E Test Suite', () => {
     it('GET /api/v1/health returns health status', async () => {
       const res = await request(app.getHttpServer()).get('/api/v1/health');
       expect([200, 503]).toContain(res.status);
+    });
+  });
+
+  describe('Public User Profile', () => {
+    it('GET /api/v1/users/:address/public is accessible anonymously and returns the public projection', async () => {
+      const res = await request(app.getHttpServer())
+        .get('/api/v1/users/GDINSTRUCTOR/public')
+        .expect(200);
+
+      expect(res.body).toEqual({
+        stellarAddress: 'GDINSTRUCTOR',
+        name: 'Demo Instructor',
+        bio: 'A public instructor bio',
+        avatarUrl: 'https://example.com/avatar.png',
+        role: 'INSTRUCTOR',
+        isVerified: true,
+        createdAt: '2024-01-01T00:00:00.000Z',
+        stats: { coursesCreated: 3, certificatesEarned: 2 },
+      });
+      expect(res.body).not.toHaveProperty('email');
+      expect(mockPrismaService.user.findUnique).toHaveBeenCalledWith({
+        where: { stellarAddress: 'GDINSTRUCTOR' },
+        select: PUBLIC_USER_SELECT,
+      });
     });
   });
 

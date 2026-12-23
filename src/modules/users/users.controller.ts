@@ -15,19 +15,21 @@ import { UpdateProfileDto } from './dto/update-profile.dto';
 import { PublicUserDto } from './dto/public-user.dto';
 
 @ApiTags('users')
-@ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
 @Controller('users')
 export class UsersController {
   constructor(private readonly usersService: UsersService) { }
 
   @Get('me')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
   @ApiOperation({ summary: 'Get the authenticated user profile' })
   getMe(@CurrentUser('id') userId: string) {
     return this.usersService.findById(userId);
   }
 
   @Patch('me')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
   @ApiOperation({ summary: 'Update profile (name, email, bio, avatar)' })
   updateMe(
     @CurrentUser('id') userId: string,
@@ -44,6 +46,8 @@ export class UsersController {
   }
 
   @Get('me/instructor-stats')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
   @ApiOperation({ summary: 'Get instructor revenue and enrollment stats' })
   getInstructorStats(@CurrentUser('id') instructorId: string) {
     return this.usersService.getInstructorStats(instructorId);
