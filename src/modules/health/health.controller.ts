@@ -11,6 +11,7 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { EventsService } from '../events/events.service';
 import { VirusScanService } from '../uploads/virus-scan.service';
 import { StellarService } from '../../common/stellar/stellar.service';
+import { ReadinessIndicators } from './readiness.indicators';
 
 @ApiTags('health')
 @Controller('health')
@@ -22,6 +23,7 @@ export class HealthController {
     private readonly events: EventsService,
     private readonly virusScan: VirusScanService,
     private readonly stellar: StellarService,
+    private readonly readiness: ReadinessIndicators,
   ) {}
 
   @Get()
@@ -33,6 +35,40 @@ export class HealthController {
       () => this.eventPollerCheckpointIndicator(),
       () => this.virusScannerIndicator(),
       () => this.stellarRpcIndicator(),
+    ]);
+  }
+
+  /**
+   * Liveness probe: "is the process up and able to answer HTTP?".
+   * Deliberately touches nothing else — no database, Redis, Stellar RPC or any
+   * other network call — so a slow or broken dependency can never make the
+   * orchestrator restart a healthy process. Rate-limit exempt (see
+   * isHealthProbePath).
+   */
+  @Get('live')
+  @ApiOperation({ summary: 'Liveness probe (process only, no dependency checks)' })
+  live() {
+    return { status: 'ok', uptimeSeconds: Math.floor(process.uptime()) };
+  }
+
+  /**
+   * Readiness probe: "can this instance serve traffic right now?".
+   * Checks the dependencies every request path needs — PostgreSQL and Redis —
+   * each with a timeout. Returns 503 when one is down, so the load balancer
+   * stops routing here without restarting the process. Stellar RPC is
+   * intentionally not part of readiness: only enrollment verification needs it
+   * synchronously, and failing readiness on an RPC outage would take every
+   * unrelated endpoint out of rotation (see /health/checkpoint for the poller).
+   */
+  @Get('ready')
+  @HealthCheck()
+  @ApiOperation({
+    summary: 'Readiness probe (database and Redis, with timeouts); 503 when a critical dependency is down',
+  })
+  ready() {
+    return this.health.check([
+      () => this.readiness.database(),
+      () => this.readiness.redisCheck(),
     ]);
   }
 

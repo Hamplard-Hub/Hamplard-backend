@@ -20,12 +20,14 @@ import { JwtService } from '@nestjs/jwt';
 import { Response } from 'express';
 import { RedisRateLimitService } from '../redis-rate-limit/redis-rate-limit.service';
 import { AuthUserCacheService } from '../auth-user/auth-user-cache.service';
+import { isHealthProbePath, normalizeApiPrefix } from '../middleware/rate-limit.middleware';
 
 @Injectable()
 export class RoleThrottlerGuard implements CanActivate {
   private readonly logger = new Logger(RoleThrottlerGuard.name);
   private readonly jwt: JwtService;
 
+  private readonly apiPrefix: string;
   private readonly windowMs: number;
   private readonly windowSeconds: number;
   private readonly limits: Record<string, number>;
@@ -41,6 +43,7 @@ export class RoleThrottlerGuard implements CanActivate {
     // cached user record, so demoted/banned users lose their larger bucket.
     this.jwt = new JwtService({ secret: config.get<string>('JWT_SECRET') });
 
+    this.apiPrefix     = normalizeApiPrefix(this.config.get<string>('API_PREFIX', 'api/v1'));
     this.windowMs      = this.config.get<number>('ROLE_THROTTLE_WINDOW_MS', 60_000);
     this.windowSeconds = Math.ceil(this.windowMs / 1000);
     this.limits = {
@@ -87,6 +90,12 @@ export class RoleThrottlerGuard implements CanActivate {
     const http = context.switchToHttp();
     const req  = http.getRequest<Record<string, any>>();
     const res  = http.getResponse<Response>();
+
+    // Issue #500: liveness/readiness probes are never throttled — a 429 would
+    // read as "unhealthy" to the orchestrator. Exact paths only.
+    if (isHealthProbePath(String(req.originalUrl ?? req.url ?? ''), this.apiPrefix)) {
+      return true;
+    }
 
     const subject    = await this.resolveSubject(req);
     const roleBucket = this.limits[subject.role] !== undefined ? subject.role : 'anon';

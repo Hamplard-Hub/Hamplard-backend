@@ -5,6 +5,7 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { EventsService } from '../events/events.service';
 import type { CheckpointStatus } from '../events/events.service';
 import { VirusScanService } from '../uploads/virus-scan.service';
+import { ReadinessIndicators } from './readiness.indicators';
 
 /**
  * Exercises the real health routes end-to-end: the controller is resolved from
@@ -49,6 +50,7 @@ describe('HealthController (Issue #80 — checkpoint via health endpoint)', () =
         { provide: PrismaService, useValue: mockPrisma },
         { provide: EventsService, useValue: mockEvents },
         { provide: VirusScanService, useValue: mockVirusScan },
+        { provide: ReadinessIndicators, useValue: {} },
       ],
     }).compile();
 
