@@ -138,7 +138,7 @@ export class OtpService {
     if (!this.smsClient) {
       // Only reveal the OTP in development; never log it in other environments
       if (this.config.get<string>('NODE_ENV') === 'development') {
-        this.logger.debug(`[DEV] SMS client not configured. OTP for ${phoneNumber}: ${otp}`);
+        this.logger.debug(`[DEV] SMS client not configured. OTP generated: ${otp}`);
       } else {
         this.logger.warn('SMS client not configured. OTP was generated but not delivered.');
       }
@@ -155,9 +155,9 @@ export class OtpService {
         from: senderId,
       });
 
-      this.logger.log(`OTP sent successfully to ${phoneNumber}`);
-    } catch (error) {
-      this.logger.error(`Failed to send OTP to ${phoneNumber}:`, error);
+      this.logger.log(`OTP sent successfully for user ${userId}`);
+    } catch {
+      this.logger.error(`Failed to send OTP for user ${userId}`);
       throw new BadRequestException('Failed to send OTP. Please try again.');
     }
   }
@@ -292,7 +292,7 @@ export class OtpService {
       throw error;
     }
 
-    this.logger.log(`Phone ${phoneNumber} verified successfully for user ${userId}`);
+    this.logger.log(`Phone number verified successfully for user ${userId}`);
     return true;
   }
 

@@ -86,8 +86,8 @@ export class NotificationsService {
             where: { id: notification.id },
             data: { emailSent: true },
           });
-        } catch (error) {
-          this.logger.error(`Failed to enqueue email for user ${userId}`, error.message);
+        } catch {
+          this.logger.error(`Failed to enqueue email for user ${userId}`);
         }
       }
 
@@ -96,8 +96,8 @@ export class NotificationsService {
       }
 
       return { ...notification, emailJobId };
-    } catch (error) {
-      this.logger.error(`Failed to notify user ${userId}`, error.message);
+    } catch {
+      this.logger.error(`Failed to notify user ${userId}`);
     }
   }
 
@@ -473,9 +473,9 @@ export class NotificationsService {
               where: { id: entry.id },
               data: { lastDigestAt: new Date() },
             });
-            this.logger.log(`Digest email sent to ${recipient}`);
-          } catch (error: any) {
-            this.logger.error(`Digest email failed for ${recipient}`, error.message);
+            this.logger.log(`Digest email sent for user ${entry.userId}`);
+          } catch {
+            this.logger.error(`Digest email failed for user ${entry.userId}`);
           }
         }
 
@@ -524,8 +524,8 @@ export class NotificationsService {
         ],
       });
       return true;
-    } catch (error) {
-      this.logger.error(`Invoice email failed to ${to}`, error.message);
+    } catch {
+      this.logger.error(`Invoice email failed for invoice ${invoiceNumber}`);
       return false;
     }
   }
