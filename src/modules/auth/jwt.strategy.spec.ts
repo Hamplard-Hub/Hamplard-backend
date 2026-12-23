@@ -10,7 +10,7 @@ describe('JwtStrategy', () => {
     },
     session: {
       findUnique: jest.fn(),
-      update: jest.fn(),
+      updateMany: jest.fn(),
     },
   };
 
@@ -193,7 +193,7 @@ describe('JwtStrategy', () => {
       await expect(
         strategy.validate({ sub: 'user-1', role: 'STUDENT', jti: 'access-jti' }),
       ).rejects.toThrow('Session has been revoked');
-      expect(prisma.session.update).not.toHaveBeenCalled();
+      expect(prisma.session.updateMany).not.toHaveBeenCalled();
     });
 
     it('rejects an expired session token', async () => {
@@ -204,21 +204,25 @@ describe('JwtStrategy', () => {
       await expect(
         strategy.validate({ sub: 'user-1', role: 'STUDENT', jti: 'access-jti' }),
       ).rejects.toThrow('Session has expired');
-      expect(prisma.session.update).not.toHaveBeenCalled();
+      expect(prisma.session.updateMany).not.toHaveBeenCalled();
     });
 
     it('resolves and touches lastActiveAt for an active session', async () => {
       const future = new Date(Date.now() + 86400000);
       prisma.session.findUnique.mockResolvedValue({ revokedAt: null, expiresAt: future });
-      prisma.session.update.mockResolvedValue({});
+      prisma.session.updateMany.mockResolvedValue({ count: 1 });
       const strategy = new JwtStrategy(config as any, new AuthUserCacheService(prisma as any), prisma as any);
 
       const result = await strategy.validate({ sub: 'user-1', role: 'STUDENT', jti: 'access-jti' });
 
       expect(result).toMatchObject({ id: 'user-1', jti: 'access-jti' });
-      expect(prisma.session.update).toHaveBeenCalledWith(
+      expect(prisma.session.updateMany).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: { jti: 'access-jti' },
+          where: expect.objectContaining({
+            jti: 'access-jti',
+            revokedAt: null,
+            lastActiveAt: { lt: expect.any(Date) },
+          }),
           data: expect.objectContaining({ lastActiveAt: expect.any(Date) }),
         }),
       );
@@ -231,7 +235,7 @@ describe('JwtStrategy', () => {
       await expect(
         strategy.validate({ sub: 'user-1', role: 'STUDENT', jti: 'orphan-jti' }),
       ).resolves.toMatchObject({ id: 'user-1', jti: 'orphan-jti' });
-      expect(prisma.session.update).not.toHaveBeenCalled();
+      expect(prisma.session.updateMany).not.toHaveBeenCalled();
     });
 
     it('lets through legacy tokens that carry no jti', async () => {

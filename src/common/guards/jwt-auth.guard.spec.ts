@@ -7,7 +7,6 @@ describe('JwtAuthGuard — deactivated accounts', () => {
   const prisma = {
     session: {
       findUnique: jest.fn(),
-      update: jest.fn(),
     },
   };
 
@@ -27,7 +26,6 @@ describe('JwtAuthGuard — deactivated accounts', () => {
       revokedAt: null,
       expiresAt: new Date(Date.now() + 60_000),
     });
-    prisma.session.update.mockResolvedValue({});
   });
   afterEach(() => jest.restoreAllMocks());
 

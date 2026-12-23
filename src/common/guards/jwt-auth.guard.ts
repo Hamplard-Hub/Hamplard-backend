@@ -80,9 +80,6 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
                 throw new UnauthorizedException('Session has expired');
             }
 
-            this.prisma.session
-                .update({ where: { jti: user.jti }, data: { lastActiveAt: new Date() } })
-                .catch(() => undefined);
         }
 
         return true;
