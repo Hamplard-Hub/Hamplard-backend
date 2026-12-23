@@ -96,6 +96,8 @@ describe('App E2E Test Suite', () => {
   };
 
   beforeAll(async () => {
+    process.env.CDN_SIGNING_SECRET =
+      process.env.CDN_SIGNING_SECRET ?? 'test-cdn-signing-secret';
     keypair = Keypair.random();
 
     const moduleFixture: TestingModule = await Test.createTestingModule({
