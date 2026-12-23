@@ -16,6 +16,7 @@ import {
   UserRole,
 } from "@prisma/client";
 import { PrismaService } from "../../common/prisma/prisma.service";
+import { DistributedLockService } from "../../common/scheduling/distributed-lock.service";
 import {
   CourseBackupExportPayload,
   CourseBackupValidationReport,
@@ -46,7 +47,10 @@ export interface ScheduledBackupSummary {
 export class BackupsService {
   private readonly logger = new Logger(BackupsService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly lockService: DistributedLockService,
+  ) {}
 
   /**
    * Request and immediately process a full course backup export.
@@ -568,14 +572,17 @@ export class BackupsService {
   /**
    * Scheduled automatic course backup runner.
    * Runs daily at midnight UTC to backup active and draft courses.
+   * Issue #577: Use distributed lock to prevent duplicate runs across instances
    */
   @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT, {
     name: "automatic-course-backups",
     timeZone: "UTC",
   })
   async handleScheduledAutomaticBackups(): Promise<ScheduledBackupSummary> {
-    this.logger.log("Starting daily scheduled automatic course backups...");
-    return this.runScheduledBackups();
+    return this.lockService.withLock("automatic-course-backups", 1 * 60 * 60 * 1000, async () => {
+      this.logger.log("Starting daily scheduled automatic course backups...");
+      return this.runScheduledBackups();
+    });
   }
 
   /**

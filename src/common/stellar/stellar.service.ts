@@ -387,6 +387,45 @@ export class StellarService implements OnModuleInit {
   }
 
   /**
+   * Query the contract for fee breakdown via quote_enrollment simulation.
+   * Issue #576: Ensures on-chain quotes match contract rules (fees, surcharges).
+   */
+  async quoteEnrollment(
+    courseId: string,
+    amount: number,
+  ): Promise<{
+    platformFeePercent: number;
+    platformFeeAmount: number;
+    instructorPayout: number;
+    totalPayable: number;
+  }> {
+    try {
+      const { nativeToScVal } = await import('@stellar/stellar-sdk');
+      const result = await this.simulateCall('quote_enrollment', [
+        nativeToScVal(courseId, { type: 'string' }),
+        nativeToScVal(amount, { type: 'i128' }),
+      ]);
+      
+      // Parse the result object from the contract
+      if (!result || typeof result !== 'object') {
+        throw new Error('Invalid response from contract quote_enrollment');
+      }
+
+      return {
+        platformFeePercent: Number(result.platformFeePercent || 0),
+        platformFeeAmount: Number(result.platformFeeAmount || 0),
+        instructorPayout: Number(result.instructorPayout || 0),
+        totalPayable: Number(result.totalPayable || amount),
+      };
+    } catch (error) {
+      this.logger.error(
+        `quoteEnrollment(${courseId}, ${amount}) failed: ${error.message}`,
+      );
+      throw error;
+    }
+  }
+
+  /**
    * Look up a submitted transaction by hash and report whether it succeeded.
    * Issue #249: Differentiates RPC errors from invalid hashes.
    * Returns null only for NOT_FOUND (hash not found).

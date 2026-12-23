@@ -4,6 +4,7 @@ import { Prisma } from '@prisma/client';
 import { performance } from 'perf_hooks';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { CronMonitorService } from '../cron-monitor/cron-monitor.service';
+import { DistributedLockService } from '../../common/scheduling/distributed-lock.service';
 import { LeaderboardQueryDto, LeaderboardScope } from './dto/leaderboard-query.dto';
 
 export interface LeaderboardEntry {
@@ -44,6 +45,7 @@ export class LeaderboardService {
 
   constructor(
     private readonly prisma: PrismaService,
+    private readonly lockService: DistributedLockService,
     @Optional() private readonly cronMonitor?: CronMonitorService,
   ) {}
 
@@ -100,9 +102,11 @@ export class LeaderboardService {
   @Cron(CronExpression.EVERY_HOUR)
   async handlePeriodicRecalculation() {
     const doRecalculate = async () => {
-      this.logger.log('Starting periodic leaderboard ranking recalculation...');
-      await this.recalculateRankings();
-      this.logger.log('Periodic leaderboard ranking recalculation completed.');
+      return this.lockService.withLock('leaderboard-recalculation', 1 * 60 * 60 * 1000, async () => {
+        this.logger.log('Starting periodic leaderboard ranking recalculation...');
+        await this.recalculateRankings();
+        this.logger.log('Periodic leaderboard ranking recalculation completed.');
+      });
     };
 
     if (this.cronMonitor) {

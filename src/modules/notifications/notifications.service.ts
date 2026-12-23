@@ -7,6 +7,7 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { NotificationType, UserRole } from '@prisma/client';
 import { QueueService } from '../../common/queue/queue.service';
 import { CronMonitorService } from '../cron-monitor/cron-monitor.service';
+import { DistributedLockService } from '../../common/scheduling/distributed-lock.service';
 import { UpdateNotificationPreferenceDto } from './dto/update-notification-preference.dto';
 import { getBooleanConfig } from '../../common/config/env.util';
 import {
@@ -27,6 +28,7 @@ export class NotificationsService {
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
     private readonly queueService: QueueService,
+    private readonly lockService: DistributedLockService,
     @Optional() private readonly cronMonitor?: CronMonitorService,
   ) {
     const rawPort = this.config.get<string | number>('SMTP_PORT');
@@ -408,21 +410,22 @@ export class NotificationsService {
   @Cron('0 0 8 * * *')
   async sendDailyDigest() {
     const doDigest = async () => {
-      let cursor: string | undefined;
+      return this.lockService.withLock('daily-digest', 1 * 60 * 60 * 1000, async () => {
+        let cursor: string | undefined;
 
-      while (true) {
-        const batch = await this.prisma.notificationDigestPreference.findMany({
-          where: { emailEnabled: true },
-          include: { user: true },
-          orderBy: { id: 'asc' },
-          take: NotificationsService.DIGEST_BATCH_SIZE,
-          ...(cursor ? { skip: 1, cursor: { id: cursor } } : {}),
-        });
+        while (true) {
+          const batch = await this.prisma.notificationDigestPreference.findMany({
+            where: { emailEnabled: true },
+            include: { user: true },
+            orderBy: { id: 'asc' },
+            take: NotificationsService.DIGEST_BATCH_SIZE,
+            ...(cursor ? { skip: 1, cursor: { id: cursor } } : {}),
+          });
 
-        if (!batch.length) {
-          break;
-        }
-        cursor = batch[batch.length - 1].id;
+          if (!batch.length) {
+            break;
+          }
+          cursor = batch[batch.length - 1].id;
 
         for (const entry of batch) {
           const since = entry.lastDigestAt ?? new Date(Date.now() - 24 * 60 * 60 * 1000);
@@ -482,7 +485,8 @@ export class NotificationsService {
         if (batch.length < NotificationsService.DIGEST_BATCH_SIZE) {
           break;
         }
-      }
+        }
+      });
     };
 
     if (this.cronMonitor) {

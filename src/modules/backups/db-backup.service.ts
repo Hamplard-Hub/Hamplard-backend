@@ -15,6 +15,7 @@ import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Cron } from '@nestjs/schedule';
 import { CronMonitorService } from '../cron-monitor/cron-monitor.service';
+import { DistributedLockService } from '../../common/scheduling/distributed-lock.service';
 import {
   DeleteObjectsCommand,
   ListObjectsV2Command,
@@ -70,6 +71,7 @@ export class DbBackupService {
   constructor(
     private readonly config: ConfigService,
     @Inject(DB_BACKUP_S3_CLIENT) private readonly s3Client: S3Client,
+    private readonly lockService: DistributedLockService,
     @Optional() private readonly cronMonitor?: CronMonitorService,
   ) {}
 
@@ -78,10 +80,12 @@ export class DbBackupService {
     timeZone: 'UTC',
   })
   async handleScheduledBackup(): Promise<BackupRunStatus> {
-    if (this.cronMonitor) {
-      return this.cronMonitor.run('nightly-database-backup', () => this.runBackup());
-    }
-    return this.runBackup();
+    return this.lockService.withLock('nightly-database-backup', 2 * 60 * 60 * 1000, async () => {
+      if (this.cronMonitor) {
+        return this.cronMonitor.run('nightly-database-backup', () => this.runBackup());
+      }
+      return this.runBackup();
+    });
   }
 
   async runBackup(): Promise<BackupRunStatus> {

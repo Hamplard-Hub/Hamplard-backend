@@ -12,6 +12,7 @@ import {
   Prisma,
 } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { DistributedLockService } from '../../common/scheduling/distributed-lock.service';
 import {
   RestoreCourseBackupDto,
   RestoreCoursesDto,
@@ -42,7 +43,10 @@ type TxClient = Prisma.TransactionClient;
 export class RestoreService {
   private readonly logger = new Logger(RestoreService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly lockService: DistributedLockService,
+  ) {}
 
   /**
    * Queue or immediately execute a course restore from backup payload.
@@ -191,27 +195,30 @@ export class RestoreService {
 
   /**
    * Poll scheduled restores every minute and execute due jobs.
+   * Issue #577: Use distributed lock to prevent duplicate runs across instances
    */
   @Cron(CronExpression.EVERY_MINUTE)
   async processScheduledRestores() {
-    const due = await this.prisma.courseRestoreJob.findMany({
-      where: {
-        status: CourseRestoreStatus.SCHEDULED,
-        scheduledFor: { lte: new Date() },
-      },
-      take: 5,
-      orderBy: { scheduledFor: 'asc' },
-    });
+    return this.lockService.withLock('restore-poller', 1 * 60 * 1000, async () => {
+      const due = await this.prisma.courseRestoreJob.findMany({
+        where: {
+          status: CourseRestoreStatus.SCHEDULED,
+          scheduledFor: { lte: new Date() },
+        },
+        take: 5,
+        orderBy: { scheduledFor: 'asc' },
+      });
 
-    for (const job of due) {
-      try {
-        await this.executeJob(job.id);
-      } catch (error) {
-        this.logger.error(
-          `Scheduled restore ${job.id} failed: ${error?.message ?? error}`,
-        );
+      for (const job of due) {
+        try {
+          await this.executeJob(job.id);
+        } catch (error) {
+          this.logger.error(
+            `Scheduled restore ${job.id} failed: ${error?.message ?? error}`,
+          );
+        }
       }
-    }
+    });
   }
 
   async executeJob(jobId: string) {
