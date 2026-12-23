@@ -5,6 +5,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { FeeCalculatorService } from '../billing/fee-calculator.service';
 import { SearchService } from '../search/search.service';
 import { CacheService } from '../../common/cache/cache.service';
+import { StellarService } from '../../common/stellar/stellar.service';
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { CdnService } from '../uploads/cdn.service';
 import { ConfigService } from '@nestjs/config';
@@ -136,6 +137,11 @@ describe('CoursesService', () => {
             signLessonMediaUrl: jest.fn((url?: string | null) =>
               url ? { url, expiresAt: null } : null),
           },
+        },
+        {
+          provide: StellarService,
+          // Contract reads return null (unmapped) unless a test overrides it.
+          useValue: { getCourseCapacityOnChain: jest.fn().mockResolvedValue(null) },
         },
       ],
     }).compile();
@@ -686,6 +692,7 @@ describe('CoursesService status transitions (issue #232)', () => {
       mockCache as any,
       { get: jest.fn(() => 20) } as any,
       {} as any,
+      { getCourseCapacityOnChain: jest.fn().mockResolvedValue(null) } as any,
     );
   });
 

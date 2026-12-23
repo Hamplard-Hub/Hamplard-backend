@@ -55,6 +55,7 @@ describe('CoursesService.getCheckoutBreakdown() (issue #441)', () => {
       {} as any,
       { get: jest.fn() } as any,
       {} as any,
+      { getCourseCapacityOnChain: jest.fn().mockResolvedValue(null) } as any,
     );
   });
 

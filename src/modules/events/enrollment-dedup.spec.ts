@@ -83,6 +83,16 @@ describe('Enrollment stats deduplication across API and chain paths (Issue #231)
       create: jest.fn().mockImplementation(({ data }) => Promise.resolve({ id: 'pay-1', ...data })),
     },
     coursePrerequisite: { findMany: jest.fn().mockResolvedValue([]) },
+    // Stubs for EnrollmentsService.create()'s transaction body (issues #450+)
+    // — this spec only asserts stat deduplication, not those side effects.
+    wishlistItem: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
+    invoice: { create: jest.fn().mockResolvedValue({ id: 'inv-1' }) },
+    refund: { create: jest.fn().mockResolvedValue({ id: 'ref-1' }) },
+    lessonProgress: {
+      findUnique: jest.fn().mockResolvedValue(null),
+      create: jest.fn().mockResolvedValue({}),
+      update: jest.fn().mockResolvedValue({}),
+    },
     chainEvent: { create: jest.fn().mockResolvedValue({}) },
     eventPollerCheckpoint: {
       findUnique: jest.fn().mockResolvedValue(null),
@@ -149,7 +159,7 @@ describe('Enrollment stats deduplication across API and chain paths (Issue #231)
         { provide: AnalyticsService, useValue: { trackEvent: jest.fn().mockResolvedValue({}) } },
         { provide: StellarService, useValue: stellar },
         { provide: NotificationsService, useValue: { notifyUser: jest.fn().mockResolvedValue({}) } },
-        { provide: CoursesService, useValue: {} },
+        { provide: CoursesService, useValue: { invalidateCourseCapacity: jest.fn().mockResolvedValue(undefined) } },
         { provide: CheckoutQuoteService, useValue: checkoutQuotes },
         {
           provide: FraudDetectionService,

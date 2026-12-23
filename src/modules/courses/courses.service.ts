@@ -1,6 +1,10 @@
 import {
-  Injectable, NotFoundException, ForbiddenException,
-  ConflictException, BadRequestException, Logger,
+  Injectable,
+  NotFoundException,
+  ForbiddenException,
+  ConflictException,
+  BadRequestException,
+  Logger,
 } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { ConfigService } from '@nestjs/config';
@@ -9,6 +13,7 @@ import { FeeCalculatorService } from '../billing/fee-calculator.service';
 import { SearchService, CourseSearchDocument } from '../search/search.service';
 import { CacheService } from '../../common/cache/cache.service';
 import { CdnService } from '../uploads/cdn.service';
+import { StellarService } from '../../common/stellar/stellar.service';
 import { CourseStatus, NotificationType, UserRole, AuditAction, AuditTargetType, EnrollmentStatus, Prisma } from '@prisma/client';
 import { CreateCourseDto } from './dto/create-course.dto';
 import { UpdateCourseDto } from './dto/update-course.dto';
@@ -65,6 +70,7 @@ export class CoursesService {
     private readonly cache: CacheService,
     private readonly config: ConfigService,
     private readonly cdn: CdnService,
+    private readonly stellar: StellarService,
   ) {}
 
   /** Issue #92 — invalidate cached course listings/categories on content updates. */
@@ -73,6 +79,81 @@ export class CoursesService {
       this.cache.invalidateNamespace('courses:list'),
       this.cache.invalidateNamespace('courses:categories'),
     ]);
+  }
+
+  // -----------------------------------------------------
+  // COURSE CAPACITY (issue #637 — contract is the source of truth)
+  // -----------------------------------------------------
+
+  /**
+   * Capacity of a course as configured on-chain, read through the Redis cache
+   * so course endpoints do not simulate a contract call per request.
+   *
+   * Never writes to the cache on failure: a stale-but-valid value survives an
+   * RPC outage instead of being replaced by nulls, and a cold miss returns
+   * nulls without persisting them.
+   */
+  async getCourseCapacity(courseId: string): Promise<{
+    capacity: number | null;
+    capacityMode: 'Lifetime' | 'Concurrent';
+    seatsRemaining: number | null;
+  } | null> {
+    const key = this.cache.buildKey('courses:capacity', { courseId });
+    try {
+      const cached = await this.cache.get<{
+        capacity: number | null;
+        capacityMode: 'Lifetime' | 'Concurrent';
+        seatsRemaining: number | null;
+      }>(key);
+      if (cached) return cached;
+    } catch {
+      /* CacheService already logs read failures; fall through to the chain. */
+    }
+
+    try {
+      const onChain = await this.stellar.getCourseCapacityOnChain(courseId);
+      if (!onChain) return null; // not registered on-chain — do not cache
+      const value = {
+        capacity: onChain.capacity,
+        capacityMode: onChain.capacityMode,
+        seatsRemaining: onChain.seatsRemaining,
+      };
+      await this.cache.set(key, value, 300);
+      return value;
+    } catch (error) {
+      this.logger.warn(
+        `Capacity read failed for course ${courseId}: ` +
+          `${error instanceof Error ? error.message : String(error)}`,
+      );
+      return null;
+    }
+  }
+
+  /** Drop the cached capacity for one course (enrollment/capacity events). */
+  async invalidateCourseCapacity(courseId: string): Promise<void> {
+    await this.cache.del(this.cache.buildKey('courses:capacity', { courseId }));
+  }
+
+  /**
+   * Spread `capacity`, `capacityMode` and `seatsRemaining` onto a course
+   * object. Unlimited (or not-yet-synced) courses get nulls, as required.
+   */
+  async attachCourseCapacity<T extends { id: string }>(
+    course: T,
+  ): Promise<
+    T & {
+      capacity: number | null;
+      capacityMode: 'Lifetime' | 'Concurrent' | null;
+      seatsRemaining: number | null;
+    }
+  > {
+    const capacity = await this.getCourseCapacity(course.id);
+    return {
+      ...course,
+      capacity: capacity?.capacity ?? null,
+      capacityMode: capacity?.capacityMode ?? null,
+      seatsRemaining: capacity?.seatsRemaining ?? null,
+    };
   }
 
   /** Notify every current wishlist entry once when a course's price decreases. */
@@ -140,7 +221,7 @@ export class CoursesService {
    * On submission, status becomes PENDING and admin is notified.
    *
    * Does NOT index into search — only ACTIVE courses are searchable.
-   * 
+   *
    * Issue #242: Platform fee is set from config (not from instructor DTO).
    * Only admins can override via setPlatformFee().
    */
@@ -153,18 +234,18 @@ export class CoursesService {
 
     const course = await this.prisma.course.create({
       data: {
-        id:                 dto.courseId,
+        id: dto.courseId,
         instructorAddress,
-        title:              dto.title,
-        description:        dto.description,
-        category:           dto.category,
-        level:              dto.level ?? 'Beginner',
-        language:           dto.language ?? 'English',
-        thumbnailUrl:       dto.thumbnailUrl,
-        previewVideoUrl:    dto.previewVideoUrl,
-        price:              dto.price,
+        title: dto.title,
+        description: dto.description,
+        category: dto.category,
+        level: dto.level ?? 'Beginner',
+        language: dto.language ?? 'English',
+        thumbnailUrl: dto.thumbnailUrl,
+        previewVideoUrl: dto.previewVideoUrl,
+        price: dto.price,
         platformFeePercent: platformFeePercent,
-        status:             CourseStatus.DRAFT,
+        status: CourseStatus.DRAFT,
       },
     });
 
@@ -212,7 +293,11 @@ export class CoursesService {
       NotificationType.COURSE_SUBMITTED_FOR_REVIEW,
       'Course submitted for review',
       `"${course.title}" by ${course.instructor?.name ?? 'an instructor'} is awaiting review`,
-      { courseId, instructorId: course.instructor?.id, instructorAddress: course.instructorAddress },
+      {
+        courseId,
+        instructorId: course.instructor?.id,
+        instructorAddress: course.instructorAddress,
+      },
     );
     return updated;
   }
@@ -230,7 +315,12 @@ export class CoursesService {
     const updated = await this.prisma.course.update({
       where: { id: courseId },
       // Rejection feedback is internal to the review loop; never publish it.
-      data: { status: CourseStatus.ACTIVE, approvedAt: new Date(), rejectionReason: null, rejectedAt: null },
+      data: {
+        status: CourseStatus.ACTIVE,
+        approvedAt: new Date(),
+        rejectionReason: null,
+        rejectedAt: null,
+      },
     });
 
     // Index the approved course into the search engine
@@ -320,7 +410,11 @@ export class CoursesService {
         action: AuditAction.COURSE_REJECTED,
         targetType: AuditTargetType.COURSE,
         targetId: courseId,
-        metadata: { courseTitle: course.title, instructorAddress: course.instructorAddress, reason },
+        metadata: {
+          courseTitle: course.title,
+          instructorAddress: course.instructorAddress,
+          reason,
+        },
         ipAddress,
       },
     });
@@ -345,8 +439,14 @@ export class CoursesService {
     sortOrder?: 'asc' | 'desc';
   }) {
     const {
-      category, level, status, instructorAddress, search,
-      page = 1, limit = 20, sortOrder = 'desc',
+      category,
+      level,
+      status,
+      instructorAddress,
+      search,
+      page = 1,
+      limit = 20,
+      sortOrder = 'desc',
     } = filters;
 
     const where: Prisma.CourseWhereInput = {};
@@ -366,7 +466,7 @@ export class CoursesService {
         where,
         include: {
           instructor: { select: { name: true, stellarAddress: true, avatarUrl: true } },
-          _count:     { select: { enrollments: true } },
+          _count: { select: { enrollments: true } },
         },
         // `id` tiebreaker keeps page boundaries stable when createdAt values collide,
         // so consecutive pages never duplicate or skip rows.
@@ -377,7 +477,10 @@ export class CoursesService {
       this.prisma.course.count({ where }),
     ]);
 
-    return { data: courses, meta: { total, page, limit, totalPages: Math.ceil(total / limit) } };
+    // Issue #637 — contract-derived capacity (cached; nulls on a failed read).
+    const data = await Promise.all(courses.map((course) => this.attachCourseCapacity(course)));
+
+    return { data, meta: { total, page, limit, totalPages: Math.ceil(total / limit) } };
   }
 
   /**
@@ -396,7 +499,9 @@ export class CoursesService {
     const course = await this.prisma.course.findUnique({
       where: { id },
       include: {
-        instructor: { select: { id: true, name: true, stellarAddress: true, avatarUrl: true, bio: true } },
+        instructor: {
+          select: { id: true, name: true, stellarAddress: true, avatarUrl: true, bio: true },
+        },
         modules: {
           orderBy: { position: 'asc' },
           include: {
@@ -409,6 +514,9 @@ export class CoursesService {
     if (!course) throw new NotFoundException(`Course ${id} not found`);
 
     const instructorUserId = course.instructor?.id;
+    // Issue #637 — capacity fields ride along on every detail view branch.
+    const withCapacity = await this.attachCourseCapacity(course);
+
     const isOwner =
       (!!viewer?.stellarAddress && viewer.stellarAddress === course.instructorAddress) ||
       (!!viewer?.userId &&
@@ -417,7 +525,7 @@ export class CoursesService {
 
     // Owners and admins always get the full view (with signed media URLs).
     if (isOwner || isAdmin) {
-      return this.withLessonMedia(course, () => true);
+      return this.withLessonMedia(withCapacity, () => true);
     }
 
     if (course.status !== CourseStatus.ACTIVE) {
@@ -426,7 +534,7 @@ export class CoursesService {
       const isDelisted =
         course.status === CourseStatus.PAUSED || course.status === CourseStatus.ARCHIVED;
       if (isDelisted && (await this.isEnrolled(course.id, viewer))) {
-        return course;
+        return withCapacity;
       }
       throw new NotFoundException(`Course ${id} not found`);
     }
@@ -437,11 +545,11 @@ export class CoursesService {
     // drip schedule check — issue #335.
     const isEnrolled = await this.isEnrolled(course.id, viewer);
     if (isEnrolled) {
-      return this.withLessonMedia(course, (lesson) => !!lesson.isFree);
+      return this.withLessonMedia(withCapacity, (lesson) => !!lesson.isFree);
     }
 
     // Anonymous / non-enrolled callers: return a curriculum outline.
-    return this.toPublicOutline(course);
+    return this.toPublicOutline(withCapacity);
   }
 
   async findOneForViewer(id: string, userId?: string, role?: UserRole) {
@@ -614,7 +722,7 @@ export class CoursesService {
       where: { id: courseId },
       data: {
         totalEnrollments: { increment: delta.enrollments ?? 0 },
-        totalRevenue:     { increment: delta.revenue ?? 0 },
+        totalRevenue: { increment: delta.revenue ?? 0 },
       },
     });
   }
@@ -721,7 +829,12 @@ export class CoursesService {
   async approveCourse(courseId: string): Promise<boolean> {
     const { count } = await this.prisma.course.updateMany({
       where: { id: courseId },
-      data: { status: CourseStatus.ACTIVE, approvedAt: new Date(), rejectionReason: null, rejectedAt: null },
+      data: {
+        status: CourseStatus.ACTIVE,
+        approvedAt: new Date(),
+        rejectionReason: null,
+        rejectedAt: null,
+      },
     });
     if (!count) {
       this.logger.warn(`approveCourse: course ${courseId} not found`);
@@ -813,9 +926,7 @@ export class CoursesService {
 
       await this.searchService.indexCourse(doc);
     } catch (err) {
-      this.logger.error(
-        `Failed to index course ${courseId} for search: ${(err as Error).message}`,
-      );
+      this.logger.error(`Failed to index course ${courseId} for search: ${(err as Error).message}`);
     }
   }
 
@@ -837,8 +948,13 @@ export class CoursesService {
       include: {
         prerequisite: {
           select: {
-            id: true, title: true, category: true, level: true,
-            thumbnailUrl: true, status: true, totalLessons: true,
+            id: true,
+            title: true,
+            category: true,
+            level: true,
+            thumbnailUrl: true,
+            status: true,
+            totalLessons: true,
           },
         },
       },
@@ -927,9 +1043,7 @@ export class CoursesService {
       },
     });
     if (!link) {
-      throw new NotFoundException(
-        `Course ${courseId} has no prerequisite ${prerequisiteId}`,
-      );
+      throw new NotFoundException(`Course ${courseId} has no prerequisite ${prerequisiteId}`);
     }
     await this.prisma.coursePrerequisite.delete({ where: { id: link.id } });
     this.logger.log(`Prerequisite removed: ${prerequisiteId} ↛ ${courseId}`);
@@ -999,9 +1113,7 @@ export class CoursesService {
    * Detects a directed cycle in the "course requires prerequisite" graph
    * using an iterative DFS with coloring. Returns the cycle path or null.
    */
-  private findCycle(
-    edges: Array<{ courseId: string; prerequisiteId: string }>,
-  ): string[] | null {
+  private findCycle(edges: Array<{ courseId: string; prerequisiteId: string }>): string[] | null {
     const adjacency = new Map<string, string[]>();
     for (const e of edges) {
       if (!adjacency.has(e.courseId)) adjacency.set(e.courseId, []);

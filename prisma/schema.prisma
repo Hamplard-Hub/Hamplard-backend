@@ -106,6 +106,8 @@ enum NotificationType {
   REVIEW_REPLY          // instructor replied to a student's course review
   ENROLLMENT_EXPIRY_REMINDER // student: enrollment expires in 7d / 1d
   NEW_DEVICE_LOGIN      // security alert on login from a new device/IP
+  WAITLIST_READY         // a seat opened for a waitlisted student (#635)
+  CO_INSTRUCTOR_INVITED  // an instructor proposed the user as co-instructor (#636)
 }
 
 enum RefundStatus {
@@ -131,6 +133,27 @@ enum DisputeStatus {
 enum DisputeReferenceType {
   ENROLLMENT
   PAYMENT
+}
+
+/// Lifecycle of a contract-synced waitlist entry (#635).
+/// WAITING = on the on-chain list; READY = waitlist_ready fired (seat open,
+/// student has not enrolled yet); LEFT = left the list; ENROLLED = enrolled
+/// after joining (the contract drops enrolled/stale entries itself).
+enum WaitlistStatus {
+  WAITING
+  READY
+  LEFT
+  ENROLLED
+}
+
+/// Lifecycle of a co-instructor invitation (#636).
+/// PENDING   — proposed via set_co_instructors, awaiting accept_co_instructor
+/// ACCEPTED  — accept_co_instructor executed on-chain
+/// REVOKED   — replaced by a later set_co_instructors proposal or removed
+enum CoInstructorStatus {
+  PENDING
+  ACCEPTED
+  REVOKED
 }
 
 enum KycStatus {
@@ -332,6 +355,7 @@ model User {
   couponRedemptions   CouponRedemption[]    @relation("CouponRedemptions")
   disputesFiled       Dispute[]             @relation("DisputesFiled")
   disputesResolved    Dispute[]             @relation("DisputesResolved")
+  waitlistEntries     WaitlistEntry[]
   kycSubmissions      KycSubmission[]       @relation("KycSubmissions")
   kycReviews          KycSubmission[]       @relation("KycReviews")
   payoutSchedule      PayoutSchedule?       @relation("PayoutSchedule")
@@ -538,6 +562,8 @@ model Course {
   leaderboardSnapshots LeaderboardSnapshot[]
   announcements Announcement[]
   giftCodes     GiftCode[]            // issue #493
+  waitlistEntries        WaitlistEntry[]
+  coInstructorInvitations CoInstructorInvitation[]
 
   @@map("courses")
 }
@@ -1389,6 +1415,12 @@ model Dispute {
   adminNotes     String?
   resolvedById   String?              // admin who resolved
   resolvedAt     DateTime?
+  // On-chain arbitration sync (#634). caseId comes from the escalate event's
+  // topics; course/caller mirror the contract's (caller, course_id) case key so
+  // a resolve event — which carries no case id — can find this record.
+  onChainCaseId    String?  @unique
+  onChainCourseId  String?
+  onChainCaller    String?
   createdAt      DateTime             @default(now())
   updatedAt      DateTime             @updatedAt
 
@@ -1401,7 +1433,58 @@ model Dispute {
   // Issue #583: Admin queues and user deletion cascade checks.
   @@index([resolvedById])
   @@index([referenceId])
+  @@index([onChainCourseId, onChainCaller])
   @@map("disputes")
+}
+
+// ============================================================
+// WAITLISTS (contract-synced, issue #635)
+// ============================================================
+
+model WaitlistEntry {
+  id         String         @id @default(uuid())
+  courseId   String
+  studentId  String
+  status     WaitlistStatus @default(WAITING)
+  /// When the student joined the on-chain list (FIFO order source of truth).
+  /// Reset on every waitlist_joined so a rejoin moves the student to the back,
+  /// matching the contract's Vec push_back ordering.
+  enqueuedAt DateTime       @default(now())
+  readyAt    DateTime?      // set when waitlist_ready fires
+  updatedAt  DateTime       @updatedAt
+
+  student User   @relation(fields: [studentId], references: [id])
+  course  Course @relation(fields: [courseId], references: [id])
+
+  @@unique([courseId, studentId])
+  @@index([courseId, status, enqueuedAt])
+  @@map("waitlist_entries")
+}
+
+// ============================================================
+// CO-INSTRUCTORS (contract-synced, issue #636)
+// ============================================================
+
+model CoInstructorInvitation {
+  id               String               @id @default(uuid())
+  courseId         String
+  /// Contract address of the invited co-instructor (not every address maps
+  /// to a backend User).
+  inviteeAddress   String
+  /// Course instructor at proposal time — the contract event carries no actor.
+  invitedByAddress String?
+  /// Revenue share in basis points (contract unit; 10000 bps = 100%).
+  shareBps         Int
+  status           CoInstructorStatus   @default(PENDING)
+  proposedAt       DateTime             @default(now())
+  acceptedAt       DateTime?
+  updatedAt        DateTime             @updatedAt
+
+  course Course @relation(fields: [courseId], references: [id])
+
+  @@unique([courseId, inviteeAddress])
+  @@index([inviteeAddress, status])
+  @@map("co_instructor_invitations")
 }
 
 // ============================================================
