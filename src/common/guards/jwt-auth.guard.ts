@@ -1,11 +1,16 @@
+import { Injectable, ExecutionContext, UnauthorizedException, Logger } from '@nestjs/common';
 import { Injectable, ExecutionContext, UnauthorizedException, ForbiddenException, Optional } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { AuthGuard } from '@nestjs/passport';
 import { ALLOW_DEACTIVATED_KEY } from '../decorators/allow-deactivated.decorator';
 import { PrismaService } from '../prisma/prisma.service';
+import { silentError } from '../utils/silent-error';
 
 @Injectable()
 export class JwtAuthGuard extends AuthGuard('jwt') {
+    private readonly logger = new Logger(JwtAuthGuard.name);
+
+    constructor(private readonly prisma: PrismaService) {
     constructor(
         @Optional() private readonly reflector?: Reflector,
         @Optional() private readonly prisma?: PrismaService,
@@ -54,6 +59,17 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
                 select: { revokedAt: true, expiresAt: true },
             });
 
+            if (session) {
+                if (session.revokedAt) {
+                    throw new UnauthorizedException('Session has been revoked');
+                }
+                if (session.expiresAt <= new Date()) {
+                    throw new UnauthorizedException('Session has expired');
+                }
+
+                this.prisma.session
+                    .update({ where: { jti: user.jti }, data: { lastActiveAt: new Date() } })
+                    .catch(silentError(this.logger, 'Session activity update', user.jti));
             if (!session) {
                 throw new UnauthorizedException('Session not found');
             }

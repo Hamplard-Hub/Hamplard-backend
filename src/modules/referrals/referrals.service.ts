@@ -471,9 +471,9 @@ export class ReferralsService {
       kind: reward.kind,
       discountType: reward.discountType,
       discountValue: Number(reward.discountValue),
-      discountAmount: Number(discountAmount.toFixed(2)),
+      discountAmount: discountAmount,
       originalPrice,
-      finalPrice: Number(finalPrice.toFixed(2)),
+      finalPrice: finalPrice,
       expiresAt: reward.expiresAt,
     };
   }
