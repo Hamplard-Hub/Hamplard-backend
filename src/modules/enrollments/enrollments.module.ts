@@ -5,6 +5,8 @@ import { EnrollmentsService } from './enrollments.service';
 import { RefundsController } from './refunds.controller';
 import { RefundsService } from './refunds.service';
 import { FraudDetectionService } from './fraud-detection.service';
+import { EnrollmentExpiryRemindersService } from './enrollment-expiry-reminders.service';
+import { SchedulingModule } from '../../common/scheduling/scheduling.module';
 import { FraudController } from './fraud.controller';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { InvoicesModule } from '../invoices/invoices.module';
@@ -16,6 +18,7 @@ import { FeeCalculatorModule } from '../billing/fee-calculator.module';
 @Module({
   imports: [
     ConfigModule,
+    SchedulingModule,
     AnalyticsModule,
     NotificationsModule,
     InvoicesModule,
@@ -24,7 +27,7 @@ import { FeeCalculatorModule } from '../billing/fee-calculator.module';
     forwardRef(() => LessonsModule),
   ],
   controllers: [EnrollmentsController, RefundsController, FraudController],
-  providers: [EnrollmentsService, RefundsService, FraudDetectionService],
+  providers: [EnrollmentsService, RefundsService, FraudDetectionService, EnrollmentExpiryRemindersService],
   exports: [EnrollmentsService, RefundsService, FraudDetectionService],
 })
 export class EnrollmentsModule {}

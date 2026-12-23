@@ -104,6 +104,7 @@ enum NotificationType {
   COURSE_ANNOUNCEMENT   // instructor announcement to enrolled students
   COURSE_SUBMITTED_FOR_REVIEW // for admins
   REVIEW_REPLY          // instructor replied to a student's course review
+  ENROLLMENT_EXPIRY_REMINDER // student: enrollment expires in 7d / 1d
 }
 
 enum RefundStatus {
@@ -538,7 +539,6 @@ model Course {
   @@map("courses")
 }
 
-
 model CourseSearchTerm {
   id             String   @id @default(uuid())
   term           String   @unique
@@ -758,6 +758,10 @@ model Enrollment {
   discountAmount    Decimal        @default(0) // listPrice - (amountPaid - taxAmount), never negative
   discountSource    String?        // COUPON | REFERRAL | BUNDLE | null
   txHash            String?        // on-chain enrollment tx
+  // Issue #638: on-chain expiry. Both stay null for historical enrollments and
+  // when the contract reports no expiry — never back-filled with guesses.
+  expiryLedger       Int? // authoritative on-chain expiry ledger
+  expiresAt          DateTime? // wall-clock estimate derived from expiryLedger
   status            EnrollmentStatus @default(ACTIVE)
   progressPercent   Int            @default(0)  // 0-100
   completedAt       DateTime?
@@ -780,8 +784,11 @@ model Enrollment {
   invoice        Invoice?
   fraudFlag      EnrollmentFraudFlag?
   dripUnlocks    EnrollmentLessonUnlock[]
+  expiryReminders EnrollmentExpiryReminder[]
 
   @@unique([studentId, courseId])
+  // Reminder cron scans ACTIVE enrollments with an upcoming expiry.
+  @@index([status, expiresAt])
   // Drip re-sync and enrolled-viewer checks filter a course's enrollments
   // by status (`WHERE courseId = ? AND status [IN] ...`).
   @@index([courseId, status])
@@ -791,6 +798,40 @@ model Enrollment {
   @@index([couponId])
   @@index([referralRewardId])
   @@map("enrollments")
+}
+
+// Issue #638: one row per (enrollment, reminder stage). The unique key plus an
+// atomic claim guarantees each reminder is delivered once even with several
+// cron instances; status distinguishes sent / failed-pending-retry.
+enum ExpiryReminderStage {
+  SEVEN_DAYS
+  ONE_DAY
+}
+
+enum ExpiryReminderStatus {
+  PROCESSING // claimed by a worker; stale claims are retried after a lease
+  SENT // accepted by the notification system
+  FAILED // delivery failed; retried until attempts are exhausted
+  SKIPPED // user disabled every channel for this notification type
+}
+
+model EnrollmentExpiryReminder {
+  id           String               @id @default(uuid())
+  enrollmentId String
+  stage        ExpiryReminderStage
+  status       ExpiryReminderStatus @default(PROCESSING)
+  attempts     Int                  @default(1)
+  claimedAt    DateTime             @default(now())
+  sentAt       DateTime?
+  lastError    String?
+  createdAt    DateTime             @default(now())
+  updatedAt    DateTime             @updatedAt
+
+  enrollment Enrollment @relation(fields: [enrollmentId], references: [id], onDelete: Cascade)
+
+  @@unique([enrollmentId, stage])
+  @@index([status, claimedAt])
+  @@map("enrollment_expiry_reminders")
 }
 
 // Issue #333: Server-priced, HMAC-signed, short-lived checkout quote.
@@ -1022,13 +1063,13 @@ model ChainEvent {
   // Relations
   course Course? @relation(fields: [courseId], references: [id], onDelete: SetNull)
 
+  @@unique([txHash, eventIndex])
   @@index([courseId])
   @@index([eventName])
   @@index([processed])
   @@index([processed, retryAt, attemptCount])
   // Event replay / reconciliation scans events by ledger range.
   @@index([ledger])
-  @@unique([txHash, eventIndex])
   @@map("chain_events")
 }
 

@@ -477,6 +477,8 @@ export class StellarService implements OnModuleInit {
     studentAddress: string;
     courseId: string;
     amountPaid: number;
+    expiryLedger: number | null;
+    expiresAt: Date | null;
   }> {
     try {
       const result = await this.withFailover((client) => client.getTransaction(txHash));
@@ -509,6 +511,7 @@ export class StellarService implements OnModuleInit {
         studentAddress: string;
         courseId: string;
         amountPaid: number;
+        expiryLedger: number | null;
       } | null = null;
 
       for (const event of events.events) {
@@ -585,6 +588,7 @@ export class StellarService implements OnModuleInit {
                   studentAddress: parsed.student,
                   courseId: parsed.courseId,
                   amountPaid: amountFromTx,
+                  expiryLedger: StellarService.parseExpiryLedger(parsed),
                 };
                 break;
               }
@@ -609,12 +613,59 @@ export class StellarService implements OnModuleInit {
         studentAddress: verifiedData.studentAddress,
         courseId: verifiedData.courseId,
         amountPaid: verifiedData.amountPaid,
+        expiryLedger: verifiedData.expiryLedger,
+        expiresAt: StellarService.estimateLedgerTime(
+          verifiedData.expiryLedger,
+          result.ledger,
+          result.createdAt,
+        ),
       };
     } catch (error) {
       const err = error as Error;
       this.logger.error(`verifyEnrollmentTransaction(${txHash}) failed: ${err.message}`);
       throw error;
     }
+  }
+
+  /** Average Stellar ledger close time, used only to translate ledger deltas to time. */
+  static readonly LEDGER_SECONDS = 5;
+
+  /**
+   * Reads the enrollment expiry ledger from the contract's `enroll` event
+   * payload (`expiry_ledger` / `expiryLedger`). Returns null when the contract
+   * did not emit one or the value is not a positive integer: expiry is never
+   * invented here (issue #638).
+   */
+  static parseExpiryLedger(payload: any): number | null {
+    const raw = payload?.expiry_ledger ?? payload?.expiryLedger;
+    if (raw === undefined || raw === null) return null;
+    let n: number;
+    try {
+      n = typeof raw === 'bigint' ? Number(raw) : Number(String(raw));
+    } catch {
+      return null;
+    }
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+
+  /**
+   * Translates the on-chain expiry ledger into a wall-clock time anchored on
+   * the enrollment transaction's own ledger and close time. This is an
+   * estimate (ledgers close roughly every LEDGER_SECONDS); the ledger number
+   * stays the authoritative value.
+   */
+  static estimateLedgerTime(
+    expiryLedger: number | null,
+    txLedger: number | undefined,
+    txCreatedAt: number | string | undefined,
+  ): Date | null {
+    if (expiryLedger === null || !txLedger || txCreatedAt === undefined) return null;
+    const anchor = Number(txCreatedAt);
+    if (!Number.isFinite(anchor) || anchor <= 0) return null;
+    const date = new Date(
+      (anchor + (expiryLedger - txLedger) * StellarService.LEDGER_SECONDS) * 1000,
+    );
+    return Number.isNaN(date.getTime()) ? null : date;
   }
 
   // ----------------------------------------------------------
