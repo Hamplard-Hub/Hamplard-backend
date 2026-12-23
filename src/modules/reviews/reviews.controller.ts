@@ -29,6 +29,12 @@ export class ReviewsController {
     return this.reviewsService.create(studentId, courseId, dto);
   }
 
+  @Get(':courseId/reviews/summary')
+  @ApiOperation({ summary: 'Get course rating distribution (histogram) and average' })
+  getRatingSummary(@Param('courseId') courseId: string) {
+    return this.reviewsService.getRatingSummary(courseId);
+  }
+
   @Get(':courseId/reviews')
   @ApiOperation({ summary: 'List reviews for a course, paginated' })
   findForCourse(

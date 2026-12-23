@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { NotificationType } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { CacheService } from '../../common/cache/cache.service';
 import { EnrollmentsService } from '../enrollments/enrollments.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { CreateReviewDto } from './dto/create-review.dto';
@@ -21,8 +22,11 @@ export interface ReviewReplyActor {
 
 @Injectable()
 export class ReviewsService {
+  private readonly CACHE_NAMESPACE = 'reviews';
+
   constructor(
     private readonly prisma: PrismaService,
+    private readonly cacheService: CacheService,
     private readonly enrollmentsService: EnrollmentsService,
     @Optional() private readonly notificationsService?: NotificationsService,
   ) {}
@@ -65,6 +69,39 @@ export class ReviewsService {
     ]);
 
     return { data, meta: { total, page, limit } };
+  }
+
+  async getRatingSummary(courseId: string) {
+    // Check cache first
+    const cacheKey = this.cacheService.buildKey(`${this.CACHE_NAMESPACE}:summary`, { courseId });
+    const cached = await this.cacheService.get(cacheKey);
+    if (cached) return cached;
+
+    const course = await this.prisma.course.findUnique({ where: { id: courseId } });
+    if (!course) throw new NotFoundException('Course not found');
+
+    // Get distribution of ratings (1-5 stars)
+    const reviews = await this.prisma.courseReview.findMany({
+      where: { courseId },
+      select: { rating: true },
+    });
+
+    const distribution = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+    for (const review of reviews) {
+      if (review.rating >= 1 && review.rating <= 5) {
+        distribution[review.rating as 1 | 2 | 3 | 4 | 5] += 1;
+      }
+    }
+
+    const result = {
+      avgRating: course.avgRating,
+      totalReviews: course.totalReviews,
+      distribution,
+    };
+
+    // Cache for 1 hour
+    await this.cacheService.set(cacheKey, result, 3600);
+    return result;
   }
 
   async updateMyReview(studentId: string, courseId: string, dto: UpdateReviewDto) {
@@ -215,5 +252,9 @@ export class ReviewsService {
         totalReviews: agg._count._all,
       },
     });
+
+    // Invalidate cache for this course's rating summary
+    const cacheKey = this.cacheService.buildKey(`${this.CACHE_NAMESPACE}:summary`, { courseId });
+    await this.cacheService.del(cacheKey);
   }
 }

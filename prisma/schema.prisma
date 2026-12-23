@@ -367,6 +367,8 @@ model User {
   following           Follower[]            @relation("Following")        // issue #492
   giftsReceived       GiftCode[]            @relation("GiftRecipient")    // issue #493
   giftsSent           GiftCode[]            @relation("GiftSender")       // issue #493
+  lessonBookmarks     LessonBookmark[]
+  lessonNotes        LessonNote[]
 
   @@map("users")
 }
@@ -621,6 +623,8 @@ model Lesson {
   dripConfig  LessonDripConfig?
   dripUnlocks EnrollmentLessonUnlock[]
   resources   LessonResource[]
+  bookmarks   LessonBookmark[]
+  notes       LessonNote[]
 
   // Issue #581: Course curriculum queries filter by moduleId.
   @@index([moduleId])
@@ -648,6 +652,39 @@ model LessonResource {
   @@unique([lessonId, url])
   @@index([lessonId, createdAt])
   @@map("lesson_resources")
+}
+
+model LessonBookmark {
+  id        String   @id @default(uuid())
+  studentId String
+  lessonId  String
+  createdAt DateTime @default(now())
+
+  // Relations
+  student User    @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  lesson  Lesson  @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+
+  @@unique([studentId, lessonId])
+  @@index([studentId])
+  @@map("lesson_bookmarks")
+}
+
+model LessonNote {
+  id        String   @id @default(uuid())
+  studentId String
+  lessonId  String
+  timestamp Int      // seconds offset in video
+  text      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  student User   @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  lesson  Lesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+
+  @@index([studentId, lessonId])
+  @@index([studentId])
+  @@map("lesson_notes")
 }
 
 model QuizQuestion {

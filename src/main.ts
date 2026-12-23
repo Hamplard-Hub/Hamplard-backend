@@ -72,4 +72,11 @@ async function bootstrap() {
   logger.log(`Swagger docs at http://localhost:${port}/docs`);
 }
 
-bootstrap();
+bootstrap().catch((err) => {
+  const logger = new Logger('Bootstrap');
+  logger.error('Failed to start application', err);
+  if (typeof (err as any).captureException === 'function') {
+    (err as any).captureException(err);
+  }
+  process.exit(1);
+});
