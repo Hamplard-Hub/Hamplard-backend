@@ -10,6 +10,7 @@ import {
   BASE_FEE,
   Keypair,
   Account,
+  Address,
   nativeToScVal,
   scValToNative,
   xdr,
@@ -355,7 +356,7 @@ export class StellarService implements OnModuleInit {
   /** Check on-chain whether a student is enrolled in a course */
   async isEnrolledOnChain(studentAddress: string, courseId: string): Promise<boolean> {
     try {
-      const { nativeToScVal, Address } = await import('@stellar/stellar-sdk');
+      const { nativeToScVal } = await import('@stellar/stellar-sdk');
       const result = await this.simulateCall('is_enrolled', [
         new Address(studentAddress).toScVal(),
         nativeToScVal(courseId, { type: 'string' }),
@@ -476,11 +477,12 @@ export class StellarService implements OnModuleInit {
         throw new Error('Invalid response from contract quote_enrollment');
       }
 
+      const r = result as Record<string, unknown>;
       return {
-        platformFeePercent: Number(result.platformFeePercent || 0),
-        platformFeeAmount: Number(result.platformFeeAmount || 0),
-        instructorPayout: Number(result.instructorPayout || 0),
-        totalPayable: Number(result.totalPayable || amount),
+        platformFeePercent: Number(r['platformFeePercent'] || 0),
+        platformFeeAmount: Number(r['platformFeeAmount'] || 0),
+        instructorPayout: Number(r['instructorPayout'] || 0),
+        totalPayable: Number(r['totalPayable'] || amount),
       };
     } catch (error) {
       this.logger.error(
@@ -520,11 +522,12 @@ export class StellarService implements OnModuleInit {
   }
 
   /**
-   * Comprehensive enrollment transaction verification (issue #403).
+   * Comprehensive enrollment transaction verification (issue #403, #598).
    *
    * Validates:
    *  1. Transaction succeeded on-chain
-   *  2. Called the enroll method on Hamplard contract
+   *  2. The transaction envelope invokes `enroll` on the configured
+   *     Hamplard contract (not just any contract emitting look-alike events)
    *  3. Student address matches the caller
    *  4. Course ID matches
    *  5. Amount paid >= course price
@@ -553,6 +556,11 @@ export class StellarService implements OnModuleInit {
         this.logger.warn(`Enrollment tx ${txHash} status: ${result.status}`);
         throw new Error(`Transaction did not succeed (status: ${result.status})`);
       }
+
+      // 2. Assert the envelope invokes `enroll` on the configured contract
+      //    (issue #598 — prevents a transaction on a different contract from
+      //    satisfying verification via look-alike events).
+      this.assertEnvelopeInvokesEnroll(result.envelopeXdr, expectedContractId, txHash);
 
       // Extract and validate contract events
       if (!result.resultXdr) {
@@ -690,6 +698,92 @@ export class StellarService implements OnModuleInit {
       this.logger.error(`verifyEnrollmentTransaction(${txHash}) failed: ${err.message}`);
       throw error;
     }
+  }
+
+  /**
+   * Issue #598 — Assert the transaction envelope directly invokes the `enroll`
+   * function on `expectedContractId`.
+   *
+   * This check runs against the signed transaction envelope (not the emitted
+   * events) so a transaction calling a different contract — even one that emits
+   * matching look-alike events — cannot pass verification.
+   *
+   * The check is intentionally strict:
+   *  - The first operation must be an InvokeHostFunction.
+   *  - Its HostFunction must be of type invokeContract.
+   *  - The invoked contract address must equal expectedContractId.
+   *  - The invoked function name must equal "enroll".
+   *
+   * A multi-operation transaction or one with a different contract / function
+   * causes an immediate rejection.
+   */
+  private assertEnvelopeInvokesEnroll(
+    envelopeXdr: xdr.TransactionEnvelope,
+    expectedContractId: string,
+    txHash: string,
+  ): void {
+    let ops: xdr.Operation[];
+    try {
+      // The envelope wraps a TransactionV1 or FeeBump; normalise to v1.
+      const inner =
+        envelopeXdr.switch() === xdr.EnvelopeType.envelopeTypeTxFeeBump()
+          ? envelopeXdr.feeBump().tx().innerTx().v1().tx()
+          : envelopeXdr.v1().tx();
+      ops = inner.operations();
+    } catch (err) {
+      this.logger.warn(`assertEnvelopeInvokesEnroll(${txHash}): cannot parse envelope — ${(err as Error).message}`);
+      throw new Error(`Transaction envelope could not be parsed: ${(err as Error).message}`);
+    }
+
+    if (ops.length !== 1) {
+      throw new Error(
+        `Transaction must have exactly one operation, found ${ops.length}`,
+      );
+    }
+
+    const op = ops[0].body();
+    if (op.switch() !== xdr.OperationType.invokeHostFunction()) {
+      throw new Error(
+        `Transaction operation is not InvokeHostFunction (type: ${op.switch().name})`,
+      );
+    }
+
+    const hf = op.invokeHostFunctionOp().hostFunction();
+    if (hf.switch() !== xdr.HostFunctionType.hostFunctionTypeInvokeContract()) {
+      throw new Error(
+        `HostFunction is not invokeContract (type: ${hf.switch().name})`,
+      );
+    }
+
+    const invokeArgs = hf.invokeContract();
+    const contractAddress = Address.fromScAddress(invokeArgs.contractAddress()).toString();
+    const rawFunctionName = invokeArgs.functionName();
+    const functionName =
+      Buffer.isBuffer(rawFunctionName)
+        ? rawFunctionName.toString('utf8')
+        : String(rawFunctionName);
+
+    if (contractAddress !== expectedContractId) {
+      this.logger.warn(
+        `Envelope contract mismatch: got ${contractAddress}, expected ${expectedContractId} (tx ${txHash})`,
+      );
+      throw new Error(
+        `Transaction invokes contract ${contractAddress}, not the Hamplard contract`,
+      );
+    }
+
+    if (functionName !== 'enroll') {
+      this.logger.warn(
+        `Envelope function mismatch: got "${functionName}", expected "enroll" (tx ${txHash})`,
+      );
+      throw new Error(
+        `Transaction invokes function "${functionName}", not "enroll"`,
+      );
+    }
+
+    this.logger.debug(
+      `Envelope check passed: contract=${contractAddress} function=${functionName} (tx ${txHash})`,
+    );
   }
 
   /** Average Stellar ledger close time, used only to translate ledger deltas to time. */
