@@ -781,3 +781,20 @@ model LiveSessionRsvp {
   @@index([studentId])
   @@map("live_session_rsvps")
 }
+
+
+// Issue #599 — Stores the result of each enrollment reconciliation run so
+// admins can query the latest mismatch report via GET /admin/reconciliation/latest.
+model EnrollmentReconciliationRun {
+  id             String   @id @default(uuid())
+  ranAt          DateTime @default(now())
+  coursesChecked Int
+  mismatchCount  Int
+  /// JSON array of CourseCountMismatch objects
+  mismatches     Json     @default("[]")
+  /// JSON array of { courseId, reason } error objects
+  errors         Json     @default("[]")
+
+  @@index([ranAt(sort: Desc)])
+  @@map("enrollment_reconciliation_runs")
+}

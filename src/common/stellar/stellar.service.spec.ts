@@ -135,3 +135,85 @@ describe('StellarService USDC/stroops conversions', () => {
     expect(() => service.stroopsToUsdc('1', 1.5)).toThrow(RangeError);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Issue #598 — assertEnvelopeInvokesEnroll
+// ---------------------------------------------------------------------------
+//
+// The private helper is tested indirectly through the public method signature,
+// or via (service as any).assertEnvelopeInvokesEnroll to keep the class API
+// clean.
+//
+// We build minimal XDR envelopes using the stellar-sdk to avoid mocking the
+// whole XDR layer.
+
+import {
+  Keypair,
+  TransactionBuilder,
+  Account,
+  Networks,
+  Operation,
+  Address,
+  nativeToScVal,
+  xdr,
+} from '@stellar/stellar-sdk';
+
+/** Builds a minimal signed TransactionEnvelope that invokes the given
+ *  contract and function with no arguments. */
+function buildEnvelope(
+  contractId: string,
+  functionName: string,
+): xdr.TransactionEnvelope {
+  const kp = Keypair.random();
+  const account = new Account(kp.publicKey(), '0');
+  const tx = new TransactionBuilder(account, {
+    fee: '100',
+    networkPassphrase: Networks.TESTNET,
+  })
+    .addOperation(
+      Operation.invokeContractFunction({
+        contract: contractId,
+        function: functionName,
+        args: [],
+      }),
+    )
+    .setTimeout(30)
+    .build();
+  tx.sign(kp);
+  return tx.toEnvelope();
+}
+
+describe('StellarService.assertEnvelopeInvokesEnroll (issue #598)', () => {
+  const CONTRACT = 'CDJIU6UAZHU7LUU7W7I2UBXESLOAINQLMG3MNF2DCIDJLTUC64CTSJGL';
+  const OTHER    = 'CAH6MM2HE5RAQFSOGRC5N7OWHUZDOMAV2B3XIPMXGXLS4T46Z3QMBDDM';
+
+  const createService = () =>
+    new StellarService({
+      get: (key: string) =>
+        ({ STELLAR_NETWORK: 'testnet', STELLAR_RPC_URL: 'http://localhost:8000', HAMPLARD_CONTRACT_ID: CONTRACT })[key],
+    } as any);
+
+  it('passes for a correct contract and enroll function', () => {
+    const service = createService();
+    const envelope = buildEnvelope(CONTRACT, 'enroll');
+    expect(() =>
+      (service as any).assertEnvelopeInvokesEnroll(envelope, CONTRACT, 'txhash'),
+    ).not.toThrow();
+  });
+
+  it('throws when the envelope calls a different contract', () => {
+    const service = createService();
+    const envelope = buildEnvelope(OTHER, 'enroll');
+    expect(() =>
+      (service as any).assertEnvelopeInvokesEnroll(envelope, CONTRACT, 'txhash'),
+    ).toThrow(/invokes contract/);
+  });
+
+  it('throws when the envelope calls a different function name', () => {
+    const service = createService();
+    const envelope = buildEnvelope(CONTRACT, 'buy_course');
+    expect(() =>
+      (service as any).assertEnvelopeInvokesEnroll(envelope, CONTRACT, 'txhash'),
+    ).toThrow(/invokes function/);
+  });
+});
